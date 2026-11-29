@@ -188,40 +188,13 @@ jobs:
             --tpslimit 4 --tpslimit-burst 4 \
             --transfers 1 --fast-list -v
 
-          echo "Direct sync master video to Unified Master Folder..."
-          rclone copy output_parade/ "gdrive,root_folder_id=${MASTER_ID}:" \
-            --include "*_4K60_MAX_CINEMA.mp4" \
-            --include "*_QA_Report.json" \
-            --include "*_SEO_meta.json" \
-            --drive-chunk-size 128M \
-            --ignore-existing \
-            --retries 8 \
-            --low-level-retries 15 \
-            --tpslimit 4 --tpslimit-burst 4 \
-            --transfers 1 --fast-list -v
-
-          echo "Direct sync master video to Active View Master Folder..."
-          rclone copy output_parade/ "gdrive,root_folder_id=${VIEW_ID}:" \
-            --include "*_4K60_MAX_CINEMA.mp4" \
-            --include "*_QA_Report.json" \
-            --include "*_SEO_meta.json" \
-            --drive-chunk-size 128M \
-            --ignore-existing \
-            --retries 8 \
-            --low-level-retries 15 \
-            --tpslimit 4 --tpslimit-burst 4 \
-            --transfers 1 --fast-list -v
-
-          echo "Direct sync master video to User Primary Master Folder (1_xWeKm.../Link_5)..."
-          rclone copy output_parade/ "gdrive,root_folder_id=${MASTER_USER_ID}:Link_5" \
-            --include "*_4K60_MAX_CINEMA.mp4" \
-            --include "*_QA_Report.json" \
-            --include "*_SEO_meta.json" \
-            --drive-chunk-size 128M \
-            --ignore-existing \
-            --retries 8 \
-            --low-level-retries 15 \
-            --tpslimit 4 --tpslimit-burst 4 \
-            --transfers 1 --fast-list -v
+          echo "Direct sync newly rendered files to Master folders via server-side copy..."
+          for f in output_parade/*_4K60_MAX_CINEMA.mp4 output_parade/*_QA_Report.json output_parade/*_SEO_meta.json; do
+            [ -e "$f" ] || continue
+            FNAME=$(basename "$f")
+            rclone copyto "gdrive,root_folder_id=${DRIVE_ID}:Rendered_4K60_Parade_MAX_CINEMA/${FNAME}" "gdrive,root_folder_id=${MASTER_ID}:${FNAME}" --drive-server-side-across-configs --ignore-existing -v
+            rclone copyto "gdrive,root_folder_id=${DRIVE_ID}:Rendered_4K60_Parade_MAX_CINEMA/${FNAME}" "gdrive,root_folder_id=${VIEW_ID}:${FNAME}" --drive-server-side-across-configs --ignore-existing -v
+            rclone copyto "gdrive,root_folder_id=${DRIVE_ID}:Rendered_4K60_Parade_MAX_CINEMA/${FNAME}" "gdrive,root_folder_id=${MASTER_USER_ID}:Link_5/${FNAME}" --drive-server-side-across-configs --ignore-existing -v
+          done
 
           echo "Assemble and triple-sync for Link 5 ${{ inputs.batch }} Project $IDX completed successfully!"
