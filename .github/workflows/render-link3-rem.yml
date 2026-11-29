@@ -16,6 +16,11 @@ on:
         description: "Target (all, assemble_only, 1..7)"
         required: false
         default: "all"
+      assemble_only:
+        description: "Skip shard rendering and assemble from existing Release shards"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -49,7 +54,7 @@ jobs:
 
   render-link3-shards:
     needs: prepare-matrix
-    if: ${{ github.event.inputs.target != 'assemble_only' }}
+    if: ${{ github.event.inputs.target != 'assemble_only' && github.event.inputs.assemble_only != true }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
     strategy:
@@ -178,9 +183,10 @@ jobs:
             --include "*_SEO_meta.json" \
             --drive-chunk-size 128M \
             --ignore-existing \
-            --retries 5 \
-            --low-level-retries 10 \
-            --transfers 2 --fast-list -v
+            --retries 8 \
+            --low-level-retries 15 \
+            --tpslimit 4 --tpslimit-burst 4 \
+            --transfers 1 --fast-list -v
 
           echo "Direct sync master video to User Primary Master Folder (1_xWeKm...)..."
           rclone copy output_parade/ "gdrive,root_folder_id=${MASTER_USER_ID}:" \
@@ -189,9 +195,10 @@ jobs:
             --include "*_SEO_meta.json" \
             --drive-chunk-size 128M \
             --ignore-existing \
-            --retries 5 \
-            --low-level-retries 10 \
-            --transfers 2 --fast-list -v
+            --retries 8 \
+            --low-level-retries 15 \
+            --tpslimit 4 --tpslimit-burst 4 \
+            --transfers 1 --fast-list -v
 
           echo "Direct sync master video to Active View Master Folder..."
           rclone copy output_parade/ "gdrive,root_folder_id=${VIEW_ID}:" \
@@ -200,8 +207,9 @@ jobs:
             --include "*_SEO_meta.json" \
             --drive-chunk-size 128M \
             --ignore-existing \
-            --retries 5 \
-            --low-level-retries 10 \
-            --transfers 2 --fast-list -v
+            --retries 8 \
+            --low-level-retries 15 \
+            --tpslimit 4 --tpslimit-burst 4 \
+            --transfers 1 --fast-list -v
 
           echo "Assemble and triple-sync for Link 3 ${{ inputs.batch }} Project $IDX completed successfully!"
