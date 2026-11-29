@@ -199,6 +199,7 @@ def analyze_and_calibrate_scene(clip_path: Path, raw_dur: float, bitrate_kbps: i
         "hqdn3d": "1.3:1.0:2.2:1.6",
         "deband": False,
         "delogo_top_right": False,
+        "pacing_speed": 1.00,
     }
     try:
         cap = cv2.VideoCapture(str(clip_path))
@@ -246,37 +247,47 @@ def analyze_and_calibrate_scene(clip_path: Path, raw_dur: float, bitrate_kbps: i
         result["sharpness"] = round(mean_sharp, 1)
 
         # -------------------------------------------------------------
-        # 1. AI GLITCH & ARTIFACT FILTER (Start & End Trim)
+        # 1. STRICT AI GLITCH & ARTIFACT FILTER (Start & End Trim)
         # -------------------------------------------------------------
-        # Head trim: Cut 0.35s base to discard AI model initial generation seed/freeze
-        st = 0.35
-        for t, d in zip(sampled_times, diffs):
-            if t <= 1.2:
-                if d < 2.5:  # Static freeze before motion starts
+        # Head trim: Cut 0.45s base to discard AI model initial generation seed/freeze
+        st = 0.45
+        for t, lap, d in zip(sampled_times, sharpness, diffs):
+            if t <= 1.4:
+                if d < 3.0 or lap < mean_sharp * 0.65:  # Static freeze or blurry start
                     st = max(st, t + 0.15)
-                elif d > max(28.0, median_diff * 2.2):  # Early warp jump
+                elif d > max(24.0, median_diff * 1.9):  # Early warp jump
                     st = max(st, t + 0.15)
 
         # Tail trim: AI video diffusion models almost ALWAYS melt/warp in the last 0.8s - 1.2s
-        # Enforce at least 0.65s tail cutoff to guarantee zero melted/distorted limbs
-        et = max(st + 2.5, duration - 0.70)
+        # Enforce at least 0.85s tail cutoff to guarantee zero melted/distorted limbs
+        et = max(st + 2.8, duration - 0.85)
         for t, lap, d in reversed(list(zip(sampled_times, sharpness, diffs))):
-            if t >= duration - 2.0:
-                if lap < mean_sharp * 0.58 or d > max(26.0, median_diff * 2.0):
+            if t >= duration - 2.2:
+                if lap < mean_sharp * 0.62 or d > max(23.0, median_diff * 1.85):
                     et = min(et, t - 0.15)
 
         # Detect internal AI morphing/tearing within the clip
-        warp_zones = [t for t, d in zip(sampled_times, diffs) if (st < t < et and d > max(26.0, median_diff * 2.1))]
+        warp_zones = [t for t, d in zip(sampled_times, diffs) if (st < t < et and d > max(23.0, median_diff * 1.9))]
         if warp_zones:
             seg_a_len = warp_zones[0] - st
             seg_b_len = et - warp_zones[-1]
-            if seg_b_len >= 3.5 and seg_b_len >= seg_a_len:
+            if seg_b_len >= 3.2 and seg_b_len >= seg_a_len:
                 st = warp_zones[-1] + 0.20
-            elif seg_a_len >= 3.5:
+            elif seg_a_len >= 3.2:
                 et = warp_zones[0] - 0.15
 
         result["st"] = round(max(0.0, st), 2)
-        result["et"] = round(min(duration, max(st + 2.5, et)), 2)
+        result["et"] = round(min(duration, max(st + 2.8, et)), 2)
+
+        # Genre-adaptive Dynamic Pacing for Parade/Festival engagement
+        if median_diff < 5.0:
+            result["pacing_speed"] = 1.14
+        elif median_diff <= 14.0:
+            result["pacing_speed"] = 1.06
+        elif median_diff > 20.0:
+            result["pacing_speed"] = 0.96
+        else:
+            result["pacing_speed"] = 1.00
 
         # Adaptive Quality Tier & Compression Recovery based on per-clip Bitrate & Sharpness
         if bitrate_kbps < 11500 or result["sharpness"] < 180.0:
@@ -349,7 +360,14 @@ def normalize_parade_scene_worker(args_tuple) -> dict | None:
 
     dst = graded_dir / f"scene_{pos_idx:03d}.mp4"
 
+    speed = float(cal.get("pacing_speed", 1.0))
+    if abs(speed - 1.0) > 0.01 and (dur / speed) < 2.4:
+        speed = 1.0
+    cal["pacing_speed"] = speed
+
     vf_parts = ["scale=1280:720:flags=lanczos"]
+    if abs(speed - 1.0) > 0.01:
+        vf_parts.append(f"setpts=PTS/{speed:.4f}")
     if cal["delogo_top_right"]:
         vf_parts.append("delogo=x=1170:y=14:w=102:h=36")
     vf_parts.append(f"hqdn3d={cal['hqdn3d']}")
@@ -366,8 +384,10 @@ def normalize_parade_scene_worker(args_tuple) -> dict | None:
     if usable_audio:
         # Continuous per-clip loudness matching toward -13.5dB pre-compressor target
         makeup_db = round(max(0.5, min(9.0, -11.5 - mean_v)), 1)
+        atempo_part = f"atempo={speed:.4f}," if abs(speed - 1.0) > 0.01 else ""
 
         af_chain = (
+            f"{atempo_part}"
             "highpass=f=65,"
             "lowpass=f=11800,"
             "afftdn=nf=-22,"
@@ -393,11 +413,12 @@ def normalize_parade_scene_worker(args_tuple) -> dict | None:
         ]
     else:
         makeup_db = 0.0
+        paced_dur = dur / speed
         cmd = [
             "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
             "-ss", f"{st:.2f}", "-to", f"{et:.2f}",
             "-i", str(clip_path),
-            "-f", "lavfi", "-t", f"{dur:.2f}", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000",
+            "-f", "lavfi", "-t", f"{paced_dur:.2f}", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000",
             "-vf", vf_chain,
             "-map", "0:v:0", "-map", "1:a:0",
             "-c:v", "libx264", "-preset", "ultrafast", "-crf", "12",
