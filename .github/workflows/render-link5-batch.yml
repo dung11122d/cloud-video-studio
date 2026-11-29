@@ -212,8 +212,8 @@ jobs:
             --tpslimit 4 --tpslimit-burst 4 \
             --transfers 1 --fast-list -v
 
-          echo "Direct sync master video to User Primary Master Folder (1_xWeKm...)..."
-          rclone copy output_parade/ "gdrive,root_folder_id=${MASTER_USER_ID}:" \
+          echo "Direct sync master video to User Primary Master Folder (1_xWeKm.../Link_5)..."
+          rclone copy output_parade/ "gdrive,root_folder_id=${MASTER_USER_ID}:Link_5" \
             --include "*_4K60_MAX_CINEMA.mp4" \
             --include "*_QA_Report.json" \
             --include "*_SEO_meta.json" \
