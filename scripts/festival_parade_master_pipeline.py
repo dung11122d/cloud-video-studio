@@ -388,18 +388,19 @@ def normalize_parade_scene_worker(args_tuple) -> dict | None:
 
         af_chain = (
             f"{atempo_part}"
-            "highpass=f=65,"
-            "lowpass=f=11800,"
-            "afftdn=nf=-22,"
-            "equalizer=f=110:width_type=o:width=1.2:g=1.8,"
-            "equalizer=f=3200:width_type=o:width=1.5:g=-1.5,"
-            "equalizer=f=6500:width_type=o:width=1.5:g=1.5,"
+            "highpass=f=45,"
+            "lowpass=f=16500,"
+            "afftdn=nf=-25,"
+            "equalizer=f=75:width_type=o:width=1.0:g=2.2,"
+            "equalizer=f=240:width_type=o:width=1.1:g=-1.8,"
+            "equalizer=f=2800:width_type=o:width=1.4:g=-1.2,"
+            "equalizer=f=8500:width_type=o:width=1.6:g=2.0,"
             "aresample=48000,"
             "aformat=sample_fmts=fltp:channel_layouts=stereo,"
-            "aecho=0.85:0.88:14|21:0.16|0.13,"
-            "extrastereo=m=1.35,"
-            f"acompressor=threshold=-20dB:ratio=3.0:attack=12:release=180:makeup={makeup_db:.1f}dB,"
-            "dynaudnorm=f=150:g=11:p=0.90:m=12.0"
+            "aecho=0.90:0.92:12|19:0.08|0.06,"
+            "extrastereo=m=1.28,"
+            f"acompressor=threshold=-18dB:ratio=2.5:attack=15:release=220:makeup={makeup_db:.1f}dB,"
+            "dynaudnorm=f=180:g=15:p=0.90:m=6.0"
         )
         cmd = [
             "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
@@ -681,7 +682,7 @@ def generate_cultural_festive_bgm(out_m4a: Path, music_style: str):
     cmd = [
         "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
         "-i", str(tmp_wav),
-        "-af", "lowpass=f=2400,highpass=f=65,extrastereo=m=1.35",
+        "-af", "lowpass=f=3600,highpass=f=65,extrastereo=m=1.35",
         "-c:a", "aac", "-b:a", "256k", "-ar", "48000", "-ac", "2",
         str(out_m4a)
     ]
@@ -1031,10 +1032,11 @@ def main():
     final_mp4 = out_dir / f"{slug}_4K60_MAX_CINEMA.mp4"
     fade_out_st = max(0.0, total_dur - 4.0)
     bgm_filter = (
-        f"[0:a]volume=0.82[orig_a];"
+        f"[0:a]volume=0.88[orig_a];"
         f"[1:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
-        f"volume=0.24,afade=t=in:st=0:d=3.0,afade=t=out:st={fade_out_st:.2f}:d=4.0[bgm_a];"
-        f"[orig_a][bgm_a]amix=inputs=2:duration=first:dropout_transition=2:normalize=0,alimiter=limit=0.92[final_a]"
+        f"volume=0.20,afade=t=in:st=0:d=3.0,afade=t=out:st={fade_out_st:.2f}:d=4.0[bgm_a];"
+        f"[orig_a][bgm_a]amix=inputs=2:duration=first:dropout_transition=2:normalize=0,"
+        f"loudnorm=I=-14.0:TP=-1.0:LRA=9.0[final_a]"
     )
     subprocess.run([
         "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
