@@ -201,8 +201,14 @@ def analyze_and_calibrate_scene(clip_path: Path, raw_dur: float) -> dict:
         if sharpness:
             avg_sharp = sum(s for _, s in sharpness) / len(sharpness)
             result["sharpness"] = round(avg_sharp, 1)
-            if sharpness[-1][1] < avg_sharp * 0.40 and duration > 4.0:
-                result["et"] = round(duration - 0.30, 2)
+            if duration > 5.0:
+                result["st"] = 0.25
+            elif duration > 3.5:
+                result["st"] = 0.15
+            if sharpness[-1][1] < avg_sharp * 0.50 and duration > 4.0:
+                result["et"] = round(duration - 0.55, 2)
+            elif duration > 5.0:
+                result["et"] = round(duration - 0.35, 2)
             else:
                 result["et"] = round(duration, 2)
 
@@ -288,11 +294,14 @@ def normalize_scene_worker(args_tuple) -> dict | None:
             makeup_db = 2.5
 
         af_chain = (
-            "highpass=f=75,"
-            "lowpass=f=11500,"
+            "highpass=f=70,"
+            "lowpass=f=16500,"
             "afftdn=nf=-25,"
-            f"acompressor=threshold=-30dB:ratio=3.5:attack=10:release=200:makeup={makeup_db:.1f}dB,"
-            "dynaudnorm=f=75:g=7:p=0.92:m=30.0,"
+            "equalizer=f=220:width_type=o:width=1.2:g=-1.5,"
+            "equalizer=f=3500:width_type=o:width=1.4:g=1.8,"
+            "equalizer=f=9000:width_type=o:width=1.6:g=1.5,"
+            f"acompressor=threshold=-28dB:ratio=3.0:attack=12:release=220:makeup={makeup_db:.1f}dB,"
+            "dynaudnorm=f=160:g=13:p=0.90:m=8.0,"
             "aresample=48000,"
             "aformat=sample_fmts=fltp:channel_layouts=stereo"
         )
