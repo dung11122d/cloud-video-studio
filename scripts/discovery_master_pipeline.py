@@ -169,6 +169,7 @@ def analyze_and_calibrate_scene(clip_path: Path, raw_dur: float) -> dict:
         "saturation": 1.06,
         "gamma": 1.02,
         "delogo_top_right": False,
+        "drop_scene": False,
     }
     try:
         import cv2
@@ -181,8 +182,10 @@ def analyze_and_calibrate_scene(clip_path: Path, raw_dur: float) -> dict:
         sharpness = []
         lumas = []
         sats = []
+        diffs = []
         tr_patches = []
-        step = max(int(fps // 2), 1)
+        prev_gray = None
+        step = max(int(fps // 4), 1)
 
         for idx in range(frame_count):
             if not cap.grab():
@@ -193,7 +196,10 @@ def analyze_and_calibrate_scene(clip_path: Path, raw_dur: float) -> dict:
                     small = cv2.resize(frame, (320, 180))
                     gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
                     hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
+                    diff = float(np.abs(gray.astype(np.float32) - prev_gray.astype(np.float32)).mean()) if prev_gray is not None else 0.0
+                    prev_gray = gray
                     sharpness.append((idx / fps, float(cv2.Laplacian(gray, cv2.CV_64F).var())))
+                    diffs.append(diff)
                     lumas.append(float(gray.mean()))
                     sats.append(float(hsv[:, :, 1].mean()))
                     # Check top-right corner patch for static white watermark (in 320x180 coords: x=285..318, y=3..14)
@@ -202,50 +208,66 @@ def analyze_and_calibrate_scene(clip_path: Path, raw_dur: float) -> dict:
 
         if sharpness:
             avg_sharp = sum(s for _, s in sharpness) / len(sharpness)
+            median_diff = float(np.median(diffs[1:])) if len(diffs) > 1 else 8.0
             result["sharpness"] = round(avg_sharp, 1)
             if DIALOGUE_MODE:
-                # Speech-safe: never clip opening words; only trim severe tail blur collapse
+                # Speech-safe: never clip opening words; only trim severe tail blur/freeze collapse
                 result["st"] = 0.0
-                if sharpness[-1][1] < avg_sharp * 0.40 and duration > 4.0:
-                    result["et"] = round(duration - 0.15, 2)
+                if (sharpness[-1][1] < avg_sharp * 0.42 or (len(diffs) > 2 and diffs[-1] > max(26.0, median_diff * 2.2))) and duration > 4.0:
+                    result["et"] = round(duration - 0.18, 2)
                 else:
                     result["et"] = round(duration, 2)
             else:
-                if duration > 5.0:
-                    result["st"] = 0.25
-                elif duration > 3.5:
-                    result["st"] = 0.15
+                st = 0.25 if duration > 5.0 else (0.15 if duration > 3.5 else 0.0)
                 if sharpness[-1][1] < avg_sharp * 0.50 and duration > 4.0:
-                    result["et"] = round(duration - 0.55, 2)
+                    et = duration - 0.55
                 elif duration > 5.0:
-                    result["et"] = round(duration - 0.35, 2)
+                    et = duration - 0.35
                 else:
-                    result["et"] = round(duration, 2)
+                    et = duration
+
+                bad_times = []
+                for i_s, ((t_s, lap_s), d_s, lu_s) in enumerate(zip(sharpness, diffs, lumas)):
+                    if st < t_s < et:
+                        luma_jump = abs(lu_s - lumas[i_s - 1]) if i_s > 0 else 0.0
+                        if d_s > max(22.0, median_diff * 1.9) or luma_jump > 20.0 or lap_s < avg_sharp * 0.45:
+                            bad_times.append(t_s)
+
+                if bad_times:
+                    cuts = [st] + bad_times + [et]
+                    best_st, best_et = st, et
+                    best_len = -1.0
+                    for i_c in range(len(cuts) - 1):
+                        c_s = cuts[i_c] + (0.18 if i_c > 0 else 0.0)
+                        c_e = cuts[i_c + 1] - (0.15 if i_c + 1 < len(cuts) - 1 else 0.0)
+                        if (c_e - c_s) > best_len:
+                            best_len = c_e - c_s
+                            best_st, best_et = c_s, c_e
+                    if best_len >= 2.6:
+                        st, et = best_st, best_et
+                    elif len(bad_times) >= 2:
+                        result["drop_scene"] = True
+
+                if avg_sharp < 30.0 or (et - st) < 2.5:
+                    result["drop_scene"] = True
+
+                result["st"] = round(max(0.0, st), 2)
+                result["et"] = round(min(duration, max(st + 2.5, et)), 2)
 
         if lumas:
             mean_luma = sum(lumas) / len(lumas)
             result["luma"] = round(mean_luma, 1)
-            # Auto-adjust exposure/gamma for dark nocturnal scenes or bright snow/sky scenes
-            if mean_luma < 75.0:
-                result["gamma"] = 1.12
-                result["brightness"] = 0.03
-                result["contrast"] = 1.04
-            elif mean_luma < 95.0:
-                result["gamma"] = 1.06
-                result["brightness"] = 0.02
-                result["contrast"] = 1.03
-            elif mean_luma > 170.0:
-                result["gamma"] = 0.95
-                result["brightness"] = -0.02
-                result["contrast"] = 1.02
+            target_luma = 122.0 if DIALOGUE_MODE else 118.0
+            luma_delta = target_luma - mean_luma
+            result["gamma"] = round(max(0.93, min(1.14, 1.0 + luma_delta * 0.0018)), 3)
+            result["brightness"] = round(max(-0.022, min(0.032, luma_delta * 0.0004)), 3)
+            result["contrast"] = 1.02 if DIALOGUE_MODE else 1.04
 
         if sats:
             mean_sat = sum(sats) / len(sats)
             result["sat"] = round(mean_sat, 1)
-            if mean_sat < 80.0:
-                result["saturation"] = 1.12
-            elif mean_sat > 150.0:
-                result["saturation"] = 1.00
+            sat_delta = 112.0 - mean_sat
+            result["saturation"] = round(max(0.98, min(1.14, 1.05 + sat_delta * 0.0012)), 3)
 
         if len(tr_patches) >= 4:
             mean_tr = sum(tr_patches) / len(tr_patches)
@@ -263,6 +285,9 @@ def normalize_scene_worker(args_tuple) -> dict | None:
     idx, clip_path, graded_dir = args_tuple
     raw_dur, has_audio, mean_v, max_v = probe_clip_audio_stats(clip_path)
     cal = analyze_and_calibrate_scene(clip_path, raw_dur)
+    if (not DIALOGUE_MODE) and cal.get("drop_scene") and idx > 1:
+        print(f"   🗑️ [AI-QA Gate] Dropping hallucinated/corrupted scene #{idx} (sharp={cal['sharpness']})", flush=True)
+        return None
     st, et = cal["st"], cal["et"]
     dur = max(et - st, 2.0)
 
@@ -277,8 +302,8 @@ def normalize_scene_worker(args_tuple) -> dict | None:
             f"scale=1280:720:flags=lanczos+accurate_rnd+full_chroma_int,"
             f"{delogo_prefix}"
             f"cas=strength=0.35,"
-            f"eq=contrast=1.02:brightness={cal['brightness']:.3f}:"
-            f"saturation=1.06:gamma={cal['gamma']:.2f},"
+            f"eq=contrast={cal['contrast']:.2f}:brightness={cal['brightness']:.3f}:"
+            f"saturation={cal['saturation']:.2f}:gamma={cal['gamma']:.2f},"
             f"format=yuv420p"
         )
     else:
@@ -294,14 +319,8 @@ def normalize_scene_worker(args_tuple) -> dict | None:
             f"unsharp=5:5:0.75:3:3:0.25,"
             f"eq=contrast={cal['contrast']:.2f}:brightness={cal['brightness']:.3f}:"
             f"saturation={cal['saturation']:.2f}:gamma={cal['gamma']:.2f},"
+            f"colorbalance=gh=0.012:bh=0.010,"
             f"format=yuv420p"
-        )
-
-    if idx == 1:
-        vf_chain += (
-            ",split=2[sharp][blur_in];"
-            "[blur_in]gblur=sigma=20[blurred];"
-            "[blurred][sharp]blend=all_expr='if(lte(T,0.5), A*(1-T/0.5)+B*(T/0.5), B)'"
         )
 
     # Smart Audio Conditioning: only amplify if real audio signal exists (max_v >= -42dB)
@@ -532,27 +551,49 @@ def generate_seo_and_qa_files(project_key: str, safe_name: str, total_dur: float
     pretty_title = re.sub(r"_12min|_10min|_72scenes", "", pretty_title, flags=re.IGNORECASE)
     pretty_title = pretty_title.replace("_", " ").replace("-", " ").strip().title()
 
-    seo_data = {
-        "project_key": project_key,
-        "youtube_title": f"{pretty_title}: Nature's Master Architect | 4K 60fps UHD Wildlife Documentary",
-        "youtube_description": (
-            f"Experience the extraordinary survival engineering of {pretty_title} in stunning True 4K 60fps Ultra HD.\n\n"
-            f"📌 Chapters:\n"
-            f"00:00 The Wild Habitat & Opening\n"
-            f"02:15 Evolutionary Engineering & Instincts\n"
-            f"05:30Extreme Survival Challenges\n"
-            f"08:45 Protecting the Next Generation\n\n"
-            f"🎧 Mastered in 48kHz Stereo (-14 LUFS) with 100% authentic wildlife acoustics & cinema color grading.\n"
-            f"#WildlifeDocumentary #4K60fps #NatureDocumentary #DiscoveryStyle #BBCWildlife #{pretty_title.replace(' ', '')}"
-        ),
-        "tags": [
-            pretty_title, f"{pretty_title} documentary", "4k 60fps wildlife documentary",
-            "nature documentary 4k", "discovery wildlife", "bbc earth style", "animal architecture",
-            "bird nest engineering", "wildlife survival", "ultra hd nature"
-        ],
-        "privacyStatus": "public",
-        "categoryId": "15"
-    }
+    if DIALOGUE_MODE:
+        seo_data = {
+            "project_key": project_key,
+            "youtube_title": f"Mario & Luigi: La Gran Aventura del Valle ({pretty_title}) | Animación 4K 60fps",
+            "youtube_description": (
+                f"¡Disfruta de una nueva aventura animada en el Reino Champiñón ({pretty_title}) en 4K 60fps Ultra HD!\n\n"
+                f"📌 Capítulos:\n"
+                f"00:00 El Misterio Comienza en el Valle\n"
+                f"02:00 El Plan de Mario, Luigi y Yoshi\n"
+                f"04:15 El Gran Desafío contra Bowser\n"
+                f"06:00 Desenlace y Celebración Final\n\n"
+                f"🎧 Audio en Español masterizado a -14 LUFS Stereo 48kHz.\n"
+                f"#MarioBros #SuperMario #Animacion4K #DibujosAnimados #MarioEnEspañol"
+            ),
+            "tags": [
+                "super mario español", "mario y luigi aventura", "dibujos animados 4k 60fps",
+                "mario kart animacion", "bowser y yoshi", "reino champiñon historia"
+            ],
+            "privacyStatus": "public",
+            "categoryId": "1"
+        }
+    else:
+        seo_data = {
+            "project_key": project_key,
+            "youtube_title": f"{pretty_title}: Nature's Master Architect | 4K 60fps Wildlife Documentary",
+            "youtube_description": (
+                f"Experience the extraordinary survival engineering of {pretty_title} in stunning True 4K 60fps Ultra HD.\n\n"
+                f"📌 Chapters:\n"
+                f"00:00 The Wild Habitat & Opening\n"
+                f"02:15 Evolutionary Engineering & Instincts\n"
+                f"05:30 Extreme Survival Challenges\n"
+                f"08:45 Protecting the Next Generation\n\n"
+                f"🎧 Mastered in 48kHz Stereo (-14 LUFS) with authentic wildlife acoustics & cinema color grading.\n"
+                f"#WildlifeDocumentary #4K60fps #NatureDocumentary #DiscoveryStyle #BBCWildlife #{pretty_title.replace(' ', '')}"
+            ),
+            "tags": [
+                pretty_title, f"{pretty_title} documentary", "4k 60fps wildlife documentary",
+                "nature documentary 4k", "discovery wildlife", "bbc earth style", "animal architecture",
+                "bird nest engineering", "wildlife survival", "ultra hd nature"
+            ],
+            "privacyStatus": "public",
+            "categoryId": "15"
+        }
     seo_path = out_dir / f"{safe_name}_SEO_meta.json"
     seo_path.write_text(json.dumps(seo_data, indent=2, ensure_ascii=False), encoding="utf-8")
 
@@ -690,10 +731,12 @@ def main():
         fade_out_st = max(0.0, total_dur - 3.5)
 
         bgm_filter = (
-            f"[0:a]volume=1.0[orig_a];"
+            f"[0:a]volume=1.0,asplit=2[orig_main][orig_sc];"
             f"[1:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
-            f"volume={args.bgm_volume:.2f},afade=t=in:st=0:d=2.5,afade=t=out:st={fade_out_st:.2f}:d=3.5[bgm_a];"
-            f"[orig_a][bgm_a]amix=inputs=2:duration=first:dropout_transition=2:normalize=0,alimiter=limit=0.95[final_a]"
+            f"volume={args.bgm_volume:.2f},afade=t=in:st=0:d=2.5,afade=t=out:st={fade_out_st:.2f}:d=3.5[bgm_raw];"
+            f"[bgm_raw][orig_sc]sidechaincompress=threshold=0.025:ratio=3.5:attack=20:release=400[bgm_ducked];"
+            f"[orig_main][bgm_ducked]amix=inputs=2:duration=first:dropout_transition=2:normalize=0,"
+            f"loudnorm=I=-14.0:TP=-1.0:LRA=9.0[final_a]"
         )
         subprocess.run([
             "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
