@@ -34,6 +34,8 @@ import time
 import urllib.request
 from pathlib import Path
 
+DIALOGUE_MODE = False
+
 ALL_XFADE_TRANSITIONS = [
     "fade", "dissolve", "smoothleft", "smoothright", "smoothup", "smoothdown",
     "circleopen", "circleclose", "wipeleft", "wiperight", "wipeup", "wipedown",
@@ -201,16 +203,24 @@ def analyze_and_calibrate_scene(clip_path: Path, raw_dur: float) -> dict:
         if sharpness:
             avg_sharp = sum(s for _, s in sharpness) / len(sharpness)
             result["sharpness"] = round(avg_sharp, 1)
-            if duration > 5.0:
-                result["st"] = 0.25
-            elif duration > 3.5:
-                result["st"] = 0.15
-            if sharpness[-1][1] < avg_sharp * 0.50 and duration > 4.0:
-                result["et"] = round(duration - 0.55, 2)
-            elif duration > 5.0:
-                result["et"] = round(duration - 0.35, 2)
+            if DIALOGUE_MODE:
+                # Speech-safe: never clip opening words; only trim severe tail blur collapse
+                result["st"] = 0.0
+                if sharpness[-1][1] < avg_sharp * 0.40 and duration > 4.0:
+                    result["et"] = round(duration - 0.15, 2)
+                else:
+                    result["et"] = round(duration, 2)
             else:
-                result["et"] = round(duration, 2)
+                if duration > 5.0:
+                    result["st"] = 0.25
+                elif duration > 3.5:
+                    result["st"] = 0.15
+                if sharpness[-1][1] < avg_sharp * 0.50 and duration > 4.0:
+                    result["et"] = round(duration - 0.55, 2)
+                elif duration > 5.0:
+                    result["et"] = round(duration - 0.35, 2)
+                else:
+                    result["et"] = round(duration, 2)
 
         if lumas:
             mean_luma = sum(lumas) / len(lumas)
@@ -258,20 +268,34 @@ def normalize_scene_worker(args_tuple) -> dict | None:
 
     dst = graded_dir / f"scene_{idx:03d}.mp4"
 
-    delogo_chain = "delogo=x=6:y=14:w=98:h=36"
-    if cal["delogo_top_right"]:
-        delogo_chain += ",delogo=x=1170:y=14:w=102:h=36"
+    if DIALOGUE_MODE:
+        delogo_parts = []
+        if cal["delogo_top_right"]:
+            delogo_parts.append("delogo=x=1170:y=14:w=102:h=36")
+        delogo_prefix = (",".join(delogo_parts) + ",") if delogo_parts else ""
+        vf_chain = (
+            f"scale=1280:720:flags=lanczos+accurate_rnd+full_chroma_int,"
+            f"{delogo_prefix}"
+            f"cas=strength=0.35,"
+            f"eq=contrast=1.02:brightness={cal['brightness']:.3f}:"
+            f"saturation=1.06:gamma={cal['gamma']:.2f},"
+            f"format=yuv420p"
+        )
+    else:
+        delogo_chain = "delogo=x=6:y=14:w=98:h=36"
+        if cal["delogo_top_right"]:
+            delogo_chain += ",delogo=x=1170:y=14:w=102:h=36"
 
-    vf_chain = (
-        f"scale=1280:720:flags=lanczos+accurate_rnd+full_chroma_int,"
-        f"{delogo_chain},"
-        f"hqdn3d=1.2:0.9:2.5:2.0,"
-        f"cas=strength=0.45,"
-        f"unsharp=5:5:0.75:3:3:0.25,"
-        f"eq=contrast={cal['contrast']:.2f}:brightness={cal['brightness']:.3f}:"
-        f"saturation={cal['saturation']:.2f}:gamma={cal['gamma']:.2f},"
-        f"format=yuv420p"
-    )
+        vf_chain = (
+            f"scale=1280:720:flags=lanczos+accurate_rnd+full_chroma_int,"
+            f"{delogo_chain},"
+            f"hqdn3d=1.2:0.9:2.5:2.0,"
+            f"cas=strength=0.45,"
+            f"unsharp=5:5:0.75:3:3:0.25,"
+            f"eq=contrast={cal['contrast']:.2f}:brightness={cal['brightness']:.3f}:"
+            f"saturation={cal['saturation']:.2f}:gamma={cal['gamma']:.2f},"
+            f"format=yuv420p"
+        )
 
     if idx == 1:
         vf_chain += (
@@ -293,18 +317,31 @@ def normalize_scene_worker(args_tuple) -> dict | None:
         else:
             makeup_db = 2.5
 
-        af_chain = (
-            "highpass=f=70,"
-            "lowpass=f=16500,"
-            "afftdn=nf=-25,"
-            "equalizer=f=220:width_type=o:width=1.2:g=-1.5,"
-            "equalizer=f=3500:width_type=o:width=1.4:g=1.8,"
-            "equalizer=f=9000:width_type=o:width=1.6:g=1.5,"
-            f"acompressor=threshold=-28dB:ratio=3.0:attack=12:release=220:makeup={makeup_db:.1f}dB,"
-            "dynaudnorm=f=160:g=13:p=0.90:m=8.0,"
-            "aresample=48000,"
-            "aformat=sample_fmts=fltp:channel_layouts=stereo"
-        )
+        if DIALOGUE_MODE:
+            af_chain = (
+                "highpass=f=85,"
+                "lowpass=f=16000,"
+                "afftdn=nf=-26,"
+                "equalizer=f=250:width_type=o:width=1.2:g=-1.5,"
+                "equalizer=f=3200:width_type=o:width=1.5:g=2.2,"
+                f"acompressor=threshold=-22dB:ratio=2.8:attack=10:release=180:makeup={min(makeup_db, 5.0):.1f}dB,"
+                "dynaudnorm=f=150:g=11:p=0.90:m=7.0,"
+                "aresample=48000,"
+                "aformat=sample_fmts=fltp:channel_layouts=stereo"
+            )
+        else:
+            af_chain = (
+                "highpass=f=70,"
+                "lowpass=f=16500,"
+                "afftdn=nf=-25,"
+                "equalizer=f=220:width_type=o:width=1.2:g=-1.5,"
+                "equalizer=f=3500:width_type=o:width=1.4:g=1.8,"
+                "equalizer=f=9000:width_type=o:width=1.6:g=1.5,"
+                f"acompressor=threshold=-28dB:ratio=3.0:attack=12:release=220:makeup={makeup_db:.1f}dB,"
+                "dynaudnorm=f=160:g=13:p=0.90:m=8.0,"
+                "aresample=48000,"
+                "aformat=sample_fmts=fltp:channel_layouts=stereo"
+            )
         cmd = [
             "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
             "-ss", f"{st:.2f}", "-to", f"{et:.2f}",
@@ -551,8 +588,12 @@ def main():
     parser.add_argument("--resolution", default="3840x2160", help="3840x2160 (4K) or 1920x1080")
     parser.add_argument("--fps", type=int, default=60, help="Target FPS (60)")
     parser.add_argument("--bgm-volume", type=float, default=0.08, help="Soft ambient pad volume under original audio")
+    parser.add_argument("--dialogue-mode", action="store_true", help="Preserve dialogue edges, boost voice clarity, 0.25s xfade")
     parser.add_argument("--output-dir", default="output")
     args = parser.parse_args()
+
+    global DIALOGUE_MODE
+    DIALOGUE_MODE = bool(args.dialogue_mode)
 
     w_str, h_str = args.resolution.lower().split("x")
     width, height = int(w_str), int(h_str)
@@ -596,12 +637,13 @@ def main():
     BATCH_SIZE = 6
     chunks = [norm_results[i:i + BATCH_SIZE] for i in range(0, len(norm_results), BATCH_SIZE)]
     total_batches = len(chunks)
-    print(f"🎞️ [3/5] Fused 0.5s Xfade + Upscaling {total_batches} batches directly to {width}x{height} @ {args.fps}fps...", flush=True)
+    xf_dur = 0.25 if DIALOGUE_MODE else 0.5
+    print(f"🎞️ [3/5] Fused {xf_dur}s Xfade + Upscaling {total_batches} batches directly to {width}x{height} @ {args.fps}fps...", flush=True)
 
     batch_tasks = []
     for b_idx, chunk in enumerate(chunks):
         b_out = batch_dir / f"batch_4k60_{b_idx:03d}.mp4"
-        batch_tasks.append((b_idx, total_batches, chunk, b_out, 0.5, b_idx * BATCH_SIZE, width, height, args.fps))
+        batch_tasks.append((b_idx, total_batches, chunk, b_out, xf_dur, b_idx * BATCH_SIZE, width, height, args.fps))
 
     rendered_batches = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
@@ -627,32 +669,44 @@ def main():
     print(f"   ✔️ Assembled 4K60 timeline ({total_dur:.2f}s) in {time.time() - t2:.1f}s", flush=True)
 
     t3 = time.time()
-    print(f"🎵 [4/5] Mixing Continuous Master Audio + Pure Warm Harmonic Pad ({int(args.bgm_volume*100)}%, NO noise hiss)...", flush=True)
-    bgm_file = out_dir / "pure_bgm.m4a"
-    generate_pure_ambient_bgm(bgm_file)
-
     safe_name = re.sub(r"[^A-Za-z0-9_-]+", "_", args.project_key).strip("_")
     final_output = out_dir / f"{safe_name}_4K60FPS_Master.mp4"
-    fade_out_st = max(0.0, total_dur - 3.5)
+    bgm_file = out_dir / "pure_bgm.m4a"
 
-    bgm_filter = (
-        f"[0:a]volume=1.0[orig_a];"
-        f"[1:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
-        f"volume={args.bgm_volume:.2f},afade=t=in:st=0:d=2.5,afade=t=out:st={fade_out_st:.2f}:d=3.5[bgm_a];"
-        f"[orig_a][bgm_a]amix=inputs=2:duration=first:dropout_transition=2:normalize=0,alimiter=limit=0.95[final_a]"
-    )
-    subprocess.run([
-        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-        "-i", str(merged_4k),
-        "-stream_loop", "-1", "-i", str(bgm_file),
-        "-filter_complex", bgm_filter,
-        "-map", "0:v:0", "-map", "[final_a]",
-        "-c:v", "copy",
-        "-c:a", "aac", "-b:a", "320k", "-ar", "48000",
-        "-movflags", "+faststart",
-        "-shortest",
-        str(final_output)
-    ], check=True)
+    if args.bgm_volume <= 0.0:
+        print("🎵 [4/5] Mastering Original Dialogue & SFX Audio (EBU R128 -14 LUFS, no extra BGM)...", flush=True)
+        subprocess.run([
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-i", str(merged_4k),
+            "-af", "loudnorm=I=-14.0:TP=-1.0:LRA=8.0",
+            "-c:v", "copy",
+            "-c:a", "aac", "-b:a", "320k", "-ar", "48000",
+            "-movflags", "+faststart",
+            str(final_output)
+        ], check=True)
+    else:
+        print(f"🎵 [4/5] Mixing Continuous Master Audio + Pure Warm Harmonic Pad ({int(args.bgm_volume*100)}%, NO noise hiss)...", flush=True)
+        generate_pure_ambient_bgm(bgm_file)
+        fade_out_st = max(0.0, total_dur - 3.5)
+
+        bgm_filter = (
+            f"[0:a]volume=1.0[orig_a];"
+            f"[1:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
+            f"volume={args.bgm_volume:.2f},afade=t=in:st=0:d=2.5,afade=t=out:st={fade_out_st:.2f}:d=3.5[bgm_a];"
+            f"[orig_a][bgm_a]amix=inputs=2:duration=first:dropout_transition=2:normalize=0,alimiter=limit=0.95[final_a]"
+        )
+        subprocess.run([
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-i", str(merged_4k),
+            "-stream_loop", "-1", "-i", str(bgm_file),
+            "-filter_complex", bgm_filter,
+            "-map", "0:v:0", "-map", "[final_a]",
+            "-c:v", "copy",
+            "-c:a", "aac", "-b:a", "320k", "-ar", "48000",
+            "-movflags", "+faststart",
+            "-shortest",
+            str(final_output)
+        ], check=True)
 
     shutil.rmtree(raw_dir, ignore_errors=True)
     shutil.rmtree(graded_dir, ignore_errors=True)
