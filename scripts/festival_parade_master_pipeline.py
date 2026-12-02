@@ -200,6 +200,7 @@ def analyze_and_calibrate_scene(clip_path: Path, raw_dur: float, bitrate_kbps: i
         "deband": False,
         "delogo_top_right": False,
         "pacing_speed": 1.00,
+        "drop_scene": False,
     }
     try:
         cap = cv2.VideoCapture(str(clip_path))
@@ -266,18 +267,35 @@ def analyze_and_calibrate_scene(clip_path: Path, raw_dur: float, bitrate_kbps: i
                 if lap < mean_sharp * 0.62 or d > max(23.0, median_diff * 1.85):
                     et = min(et, t - 0.15)
 
-        # Detect internal AI morphing/tearing within the clip
-        warp_zones = [t for t, d in zip(sampled_times, diffs) if (st < t < et and d > max(23.0, median_diff * 1.9))]
-        if warp_zones:
-            seg_a_len = warp_zones[0] - st
-            seg_b_len = et - warp_zones[-1]
-            if seg_b_len >= 3.2 and seg_b_len >= seg_a_len:
-                st = warp_zones[-1] + 0.20
-            elif seg_a_len >= 3.2:
-                et = warp_zones[0] - 0.15
+        # Detect internal AI morphing/tearing, luma flicker, or severe local blur within (st, et)
+        bad_times = []
+        for idx_s, (t, lap, d, lu) in enumerate(zip(sampled_times, sharpness, diffs, lumas)):
+            if st < t < et:
+                luma_jump = abs(lu - lumas[idx_s - 1]) if idx_s > 0 else 0.0
+                if d > max(23.0, median_diff * 1.9) or luma_jump > 20.0 or lap < mean_sharp * 0.45:
+                    bad_times.append(t)
+
+        if bad_times:
+            # Evaluate all clean contiguous intervals between [st, ...bad_times..., et] and pick the longest
+            cuts = [st] + bad_times + [et]
+            best_st, best_et = st, et
+            best_len = -1.0
+            for i_c in range(len(cuts) - 1):
+                c_s = cuts[i_c] + (0.20 if i_c > 0 else 0.0)
+                c_e = cuts[i_c + 1] - (0.15 if i_c + 1 < len(cuts) - 1 else 0.0)
+                if (c_e - c_s) > best_len:
+                    best_len = c_e - c_s
+                    best_st, best_et = c_s, c_e
+            if best_len >= 2.6:
+                st, et = best_st, best_et
+            elif len(bad_times) >= 2:
+                result["drop_scene"] = True
+
+        if mean_sharp < 35.0 or (et - st) < 2.5:
+            result["drop_scene"] = True
 
         result["st"] = round(max(0.0, st), 2)
-        result["et"] = round(min(duration, max(st + 2.8, et)), 2)
+        result["et"] = round(min(duration, max(st + 2.5, et)), 2)
 
         # Genre-adaptive Dynamic Pacing for Parade/Festival engagement
         if median_diff < 5.0:
@@ -319,27 +337,16 @@ def analyze_and_calibrate_scene(clip_path: Path, raw_dur: float, bitrate_kbps: i
         if lumas:
             mean_luma = sum(lumas) / len(lumas)
             result["luma"] = round(mean_luma, 1)
-            if mean_luma < 85.0:
-                result["gamma"] = 1.11
-                result["brightness"] = 0.030
-            elif mean_luma < 105.0:
-                result["gamma"] = 1.06
-                result["brightness"] = 0.015
-            elif mean_luma > 168.0:
-                result["gamma"] = 0.95
-                result["brightness"] = -0.020
+            # Smooth continuous exposure matching toward 124.0 target (prevents scene-to-scene brightness jumps)
+            luma_delta = 124.0 - mean_luma
+            result["gamma"] = round(max(0.93, min(1.14, 1.0 + luma_delta * 0.0018)), 3)
+            result["brightness"] = round(max(-0.025, min(0.035, luma_delta * 0.0004)), 3)
 
         if sats:
             mean_sat = sum(sats) / len(sats)
             result["sat"] = round(mean_sat, 1)
-            if mean_sat < 95.0:
-                result["saturation"] = 1.18
-            elif mean_sat < 115.0:
-                result["saturation"] = 1.12
-            elif mean_sat > 155.0:
-                result["saturation"] = 1.02
-            else:
-                result["saturation"] = 1.08
+            sat_delta = 118.0 - mean_sat
+            result["saturation"] = round(max(0.98, min(1.18, 1.08 + sat_delta * 0.0014)), 3)
 
         if len(tr_patches) >= 4:
             mean_tr = sum(tr_patches) / len(tr_patches)
@@ -355,6 +362,9 @@ def normalize_parade_scene_worker(args_tuple) -> dict | None:
     pos_idx, s_num, s_meta, clip_path, graded_dir = args_tuple
     raw_dur, has_audio, mean_v, max_v, bitrate_kbps, res_str, fps_val = probe_clip_audio_stats(clip_path)
     cal = analyze_and_calibrate_scene(clip_path, raw_dur, bitrate_kbps)
+    if cal.get("drop_scene") and pos_idx > 1:
+        print(f"   🗑️ [AI-QA Gate] Dropping hallucinated/corrupted scene #{s_num} (sharp={cal['sharpness']})", flush=True)
+        return None
     st, et = cal["st"], cal["et"]
     dur = max(et - st, 2.0)
 
@@ -376,6 +386,7 @@ def normalize_parade_scene_worker(args_tuple) -> dict | None:
     vf_parts.extend([
         f"cas=strength={cal['cas_strength']:.2f}",
         f"eq=contrast={cal['contrast']:.2f}:brightness={cal['brightness']:.3f}:saturation={cal['saturation']:.2f}:gamma={cal['gamma']:.2f}",
+        "colorbalance=rs=0.015:bs=-0.015:rh=0.025:gh=0.008:bh=-0.020",
         "format=yuv420p"
     ])
     vf_chain = ",".join(vf_parts)
@@ -764,7 +775,7 @@ def build_seo_metadata(project: dict, total_duration: float, qa_summary: dict) -
         cur_t += step
 
     return {
-        "youtube_title": f"[4K 60FPS ULTRA HD] {title} | Grand Cultural Street Parade ({mins} Mins)",
+        "youtube_title": f"{title} — Grand Cultural Street Cavalcade | 4K 60fps Ultra HD ({mins} Mins)",
         "location": loc,
         "music_and_audio_profile": {
             "style": project["music_style"],
@@ -1032,10 +1043,11 @@ def main():
     final_mp4 = out_dir / f"{slug}_4K60_MAX_CINEMA.mp4"
     fade_out_st = max(0.0, total_dur - 4.0)
     bgm_filter = (
-        f"[0:a]volume=0.88[orig_a];"
+        f"[0:a]volume=0.92,asplit=2[orig_main][orig_sc];"
         f"[1:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
-        f"volume=0.20,afade=t=in:st=0:d=3.0,afade=t=out:st={fade_out_st:.2f}:d=4.0[bgm_a];"
-        f"[orig_a][bgm_a]amix=inputs=2:duration=first:dropout_transition=2:normalize=0,"
+        f"volume=0.24,afade=t=in:st=0:d=3.0,afade=t=out:st={fade_out_st:.2f}:d=4.0[bgm_raw];"
+        f"[bgm_raw][orig_sc]sidechaincompress=threshold=0.035:ratio=3.2:attack=25:release=380[bgm_ducked];"
+        f"[orig_main][bgm_ducked]amix=inputs=2:duration=first:dropout_transition=2:normalize=0,"
         f"loudnorm=I=-14.0:TP=-1.0:LRA=9.0[final_a]"
     )
     subprocess.run([
