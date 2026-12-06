@@ -385,26 +385,7 @@ def normalize_scene_worker(args_tuple) -> dict | None:
             str(dst)
         ]
 
-    try:
-        subprocess.run(cmd, check=True)
-    except subprocess.CalledProcessError:
-        safe_fc = re.sub(r"transition=[a-zA-Z0-9_]+:", "transition=fade:", filter_complex)
-        retry_cmd = [
-            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-            "-filter_threads", "1", "-filter_complex_threads", "1",
-            *inputs,
-            "-filter_complex", safe_fc,
-            "-map", "[vout]", "-map", "[aout]",
-            "-c:v", "libx264", "-preset", target_preset,
-            "-profile:v", "high", "-level:v", "5.2",
-            "-crf", target_crf,
-            "-maxrate", f"{max_bitrate_mbps}M", "-bufsize", f"{bufsize_mbps}M",
-            "-pix_fmt", "yuv420p",
-            "-c:a", "aac", "-b:a", "320k", "-ar", "48000", "-ac", "2",
-            "-threads", "1",
-            str(out_path)
-        ]
-        subprocess.run(retry_cmd, check=True)
+    subprocess.run(cmd, check=True)
     actual_dur = probe_clip_duration(dst)
     return {
         "idx": idx,
@@ -527,26 +508,7 @@ def generate_pure_ambient_bgm(out_m4a: Path):
         "-map", "[outa]", "-c:a", "aac", "-b:a", "256k", "-ar", "48000",
         str(out_m4a)
     ]
-    try:
-        subprocess.run(cmd, check=True)
-    except subprocess.CalledProcessError:
-        safe_fc = re.sub(r"transition=[a-zA-Z0-9_]+:", "transition=fade:", filter_complex)
-        retry_cmd = [
-            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-            "-filter_threads", "1", "-filter_complex_threads", "1",
-            *inputs,
-            "-filter_complex", safe_fc,
-            "-map", "[vout]", "-map", "[aout]",
-            "-c:v", "libx264", "-preset", target_preset,
-            "-profile:v", "high", "-level:v", "5.2",
-            "-crf", target_crf,
-            "-maxrate", f"{max_bitrate_mbps}M", "-bufsize", f"{bufsize_mbps}M",
-            "-pix_fmt", "yuv420p",
-            "-c:a", "aac", "-b:a", "320k", "-ar", "48000", "-ac", "2",
-            "-threads", "1",
-            str(out_path)
-        ]
-        subprocess.run(retry_cmd, check=True)
+    subprocess.run(cmd, check=True)
 
 
 def verify_and_auto_fix_master(final_output: Path) -> dict:
