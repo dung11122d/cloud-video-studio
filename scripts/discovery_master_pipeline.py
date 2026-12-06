@@ -168,6 +168,7 @@ def analyze_and_calibrate_scene(clip_path: Path, raw_dur: float) -> dict:
         "brightness": 0.01,
         "saturation": 1.06,
         "gamma": 1.02,
+        "delogo_top_left": False,
         "delogo_top_right": False,
         "drop_scene": False,
     }
@@ -183,6 +184,7 @@ def analyze_and_calibrate_scene(clip_path: Path, raw_dur: float) -> dict:
         lumas = []
         sats = []
         diffs = []
+        tl_patches = []
         tr_patches = []
         prev_gray = None
         step = max(int(fps // 4), 1)
@@ -202,7 +204,8 @@ def analyze_and_calibrate_scene(clip_path: Path, raw_dur: float) -> dict:
                     diffs.append(diff)
                     lumas.append(float(gray.mean()))
                     sats.append(float(hsv[:, :, 1].mean()))
-                    # Check top-right corner patch for static white watermark (in 320x180 coords: x=285..318, y=3..14)
+                    # Check top-left & top-right corner patches for static white watermarks (in 320x180 coords)
+                    tl_patches.append(gray[3:14, 2:35].astype(np.float32))
                     tr_patches.append(gray[3:14, 285:318].astype(np.float32))
         cap.release()
 
@@ -269,6 +272,12 @@ def analyze_and_calibrate_scene(clip_path: Path, raw_dur: float) -> dict:
             sat_delta = 112.0 - mean_sat
             result["saturation"] = round(max(0.98, min(1.14, 1.05 + sat_delta * 0.0012)), 3)
 
+        if len(tl_patches) >= 4:
+            mean_tl = sum(tl_patches) / len(tl_patches)
+            var_tl = sum((p - mean_tl) ** 2 for p in tl_patches) / len(tl_patches)
+            if float(mean_tl.max()) > 215.0 and float(var_tl.mean()) < 18.0:
+                result["delogo_top_left"] = True
+
         if len(tr_patches) >= 4:
             mean_tr = sum(tr_patches) / len(tr_patches)
             # Static bright logo in top-right if high bright pixels with very low temporal variance
@@ -293,13 +302,16 @@ def normalize_scene_worker(args_tuple) -> dict | None:
 
     dst = graded_dir / f"scene_{idx:03d}.mp4"
 
+    delogo_parts = []
+    if cal.get("delogo_top_left"):
+        delogo_parts.append("delogo=x=9:y=21:w=147:h=54")
+    if cal["delogo_top_right"]:
+        delogo_parts.append("delogo=x=1755:y=21:w=153:h=54")
+    delogo_prefix = (",".join(delogo_parts) + ",") if delogo_parts else ""
+
     if DIALOGUE_MODE:
-        delogo_parts = []
-        if cal["delogo_top_right"]:
-            delogo_parts.append("delogo=x=1170:y=14:w=102:h=36")
-        delogo_prefix = (",".join(delogo_parts) + ",") if delogo_parts else ""
         vf_chain = (
-            f"scale=1280:720:flags=lanczos+accurate_rnd+full_chroma_int,"
+            f"scale=1920:1080:flags=lanczos+accurate_rnd+full_chroma_int,"
             f"{delogo_prefix}"
             f"cas=strength=0.35,"
             f"eq=contrast={cal['contrast']:.2f}:brightness={cal['brightness']:.3f}:"
@@ -307,16 +319,12 @@ def normalize_scene_worker(args_tuple) -> dict | None:
             f"format=yuv420p"
         )
     else:
-        delogo_chain = "delogo=x=6:y=14:w=98:h=36"
-        if cal["delogo_top_right"]:
-            delogo_chain += ",delogo=x=1170:y=14:w=102:h=36"
-
         vf_chain = (
-            f"scale=1280:720:flags=lanczos+accurate_rnd+full_chroma_int,"
-            f"{delogo_chain},"
-            f"hqdn3d=1.2:0.9:2.5:2.0,"
-            f"cas=strength=0.45,"
-            f"unsharp=5:5:0.75:3:3:0.25,"
+            f"scale=1920:1080:flags=lanczos+accurate_rnd+full_chroma_int,"
+            f"{delogo_prefix}"
+            f"hqdn3d=1.0:0.8:2.0:1.5,"
+            f"cas=strength=0.42,"
+            f"unsharp=5:5:0.60:3:3:0.20,"
             f"eq=contrast={cal['contrast']:.2f}:brightness={cal['brightness']:.3f}:"
             f"saturation={cal['saturation']:.2f}:gamma={cal['gamma']:.2f},"
             f"colorbalance=gh=0.012:bh=0.010,"
@@ -570,6 +578,10 @@ def generate_seo_and_qa_files(project_key: str, safe_name: str, total_dur: float
     pretty_title = re.sub(r"_12min|_10min|_72scenes", "", pretty_title, flags=re.IGNORECASE)
     pretty_title = pretty_title.replace("_", " ").replace("-", " ").strip().title()
 
+    is_spanish_wildlife = (not DIALOGUE_MODE) and any(
+        kw in project_key.lower()
+        for kw in ("bbtv", "espanol", "un_dia", "aguila", "pajaro", "faisan", "carpintero", "buho", "cuervo", "ciguena", "gallo", "gallito", "halcon", "ibis")
+    )
     if DIALOGUE_MODE:
         seo_data = {
             "project_key": project_key,
@@ -590,6 +602,30 @@ def generate_seo_and_qa_files(project_key: str, safe_name: str, total_dur: float
             ],
             "privacyStatus": "public",
             "categoryId": "1"
+        }
+    elif is_spanish_wildlife:
+        clean_es = re.sub(r"\b(Bbtv|Espanol|Un Dia|78Shots|78 Scenes|4K|Raw Scenes|13M|Top\d+)\b", "", pretty_title, flags=re.IGNORECASE)
+        clean_es = re.sub(r"\s+", " ", clean_es).strip()
+        seo_data = {
+            "project_key": project_key,
+            "youtube_title": f"{clean_es}: Un Día de Supervivencia Extrema | Documental de Naturaleza 4K 60fps",
+            "youtube_description": (
+                f"Descubre la vida secreta y el instinto de supervivencia de {clean_es} en impresionante calidad True 4K 60fps Ultra HD.\n\n"
+                f"📌 Capítulos:\n"
+                f"00:00 Momentos Cumbre & Amanecer Salvaje\n"
+                f"03:10 Territorio, Caza e Instinto de Supervivencia\n"
+                f"06:45 El Gran Desafío de la Naturaleza\n"
+                f"10:15 Refugio Nocturno y Supervivencia\n\n"
+                f"🎧 Sonido natural envolvente 48kHz Stereo (-14 LUFS) con gradación de color cinematográfica.\n"
+                f"#DocumentalNaturaleza #Aves4K #VidaSalvaje #4K60fps #NaturalezaEnEspañol"
+            ),
+            "tags": [
+                clean_es, f"documental {clean_es.lower()}", "documental de aves 4k 60fps",
+                "vida salvaje en español", "naturaleza extrema 4k", "bbc earth español estilo",
+                "supervivencia animal", "aves exoticas documental"
+            ],
+            "privacyStatus": "public",
+            "categoryId": "15"
         }
     else:
         seo_data = {
@@ -649,6 +685,7 @@ def main():
     parser.add_argument("--fps", type=int, default=60, help="Target FPS (60)")
     parser.add_argument("--bgm-volume", type=float, default=0.08, help="Soft ambient pad volume under original audio")
     parser.add_argument("--dialogue-mode", action="store_true", help="Preserve dialogue edges, boost voice clarity, 0.25s xfade")
+    parser.add_argument("--cold-open-hook", action="store_true", help="Prepend 2 sharpest climax wildlife teaser shots at 00:00")
     parser.add_argument("--output-dir", default="output")
     args = parser.parse_args()
 
@@ -693,6 +730,42 @@ def main():
     norm_results.sort(key=lambda r: r["idx"])
     print(f"   ✔️ Auto-calibrated & conditioned {len(norm_results)} scenes in {time.time() - t1:.1f}s", flush=True)
 
+    if args.cold_open_hook and (not DIALOGUE_MODE) and len(norm_results) >= 18:
+        # Select top 2 sharpest, most vibrant mid/climax shots (from 25%..85% of timeline) as a 7.5s Cold-Open Hook
+        lo_i = int(len(norm_results) * 0.25)
+        hi_i = int(len(norm_results) * 0.85)
+        candidates = [
+            r for r in norm_results[lo_i:hi_i]
+            if r["duration"] >= 4.5 and 80.0 <= r["calibration"]["luma"] <= 165.0
+        ]
+        candidates.sort(
+            key=lambda r: r["calibration"]["sharpness"] * (r["calibration"]["sat"] / 100.0),
+            reverse=True,
+        )
+        picked = sorted(candidates[:2], key=lambda r: r["idx"], reverse=True)
+        hook_items = []
+        for h_i, h_src in enumerate(picked, 1):
+            h_dst = graded_dir / f"hook_{h_i:02d}.mp4"
+            h_start = max(0.0, (h_src["duration"] - 3.8) / 2.0)
+            subprocess.run([
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-ss", f"{h_start:.2f}", "-t", "3.80",
+                "-i", str(h_src["path"]),
+                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "12",
+                "-c:a", "aac", "-b:a", "320k", "-ar", "48000", "-ac", "2",
+                str(h_dst)
+            ], check=True)
+            h_dur = probe_clip_duration(h_dst)
+            if h_dur >= 3.0:
+                hook_copy = dict(h_src)
+                hook_copy["scene"] = f"cold_open_hook_{h_i}_{h_src['scene']}"
+                hook_copy["path"] = h_dst
+                hook_copy["duration"] = h_dur
+                hook_items.append(hook_copy)
+        if hook_items:
+            print(f"   🔥 [Cold-Open Hook] Prepended {len(hook_items)} peak climax shots at 00:00 for max Home/TV CTR!", flush=True)
+            norm_results = hook_items + norm_results
+
     t2 = time.time()
     BATCH_SIZE = 6
     chunks = [norm_results[i:i + BATCH_SIZE] for i in range(0, len(norm_results), BATCH_SIZE)]
@@ -706,7 +779,7 @@ def main():
         batch_tasks.append((b_idx, total_batches, chunk, b_out, xf_dur, b_idx * BATCH_SIZE, width, height, args.fps))
 
     rendered_batches = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
         for b_idx, b_out, b_dur in pool.map(render_4k60_batch_worker, batch_tasks):
             rendered_batches.append((b_idx, b_out, b_dur))
             print(f"   ✔️ 4K60 Batch {b_idx+1}/{total_batches} complete ({b_dur:.2f}s)", flush=True)
