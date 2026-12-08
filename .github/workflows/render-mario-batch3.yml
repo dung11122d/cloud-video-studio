@@ -32,6 +32,9 @@ jobs:
           pf = "${{ inputs.project_filter }}".strip()
           if not pf or pf.upper() == "ALL":
               keys = [k for k, v in manifest.items() if v.get("scenes_count", 0) > 0]
+          elif "," in pf:
+              wanted = [x.strip().lower() for x in pf.split(",") if x.strip()]
+              keys = [k for k, v in manifest.items() if any(w in k.lower() for w in wanted) and v.get("scenes_count", 0) > 0]
           else:
               keys = [k for k, v in manifest.items() if pf.lower() in k.lower() and v.get("scenes_count", 0) > 0]
           print(f"Selected {len(keys)} Mario Batch 3 episodes for 4K60 rendering.")
@@ -46,7 +49,7 @@ jobs:
     timeout-minutes: 240
     strategy:
       fail-fast: false
-      max-parallel: 10
+      max-parallel: 4
       matrix:
         project: ${{ fromJson(needs.prepare-matrix.outputs.matrix) }}
 
@@ -81,8 +84,8 @@ jobs:
           SOURCE_ROOT=$(python3 -c 'import json; m=json.load(open("scripts/mario_batch3_manifest.json")); print(m["${{ matrix.project }}"]["source_root_id"])')
           echo "source_root=$SOURCE_ROOT" >> "$GITHUB_OUTPUT"
           SAFE_KEY=$(echo "${{ matrix.project }}" | sed 's/[^a-zA-Z0-9._-]/_/g')
-          if rclone lsf "gdrive,root_folder_id=${MASTER_USER_ID}:Mario_3" --include "${SAFE_KEY}*4K60FPS_Master.mp4" 2>/dev/null | grep -q "4K60FPS_Master.mp4"; then
-            echo "Already rendered & uploaded in Mario_3 - skipping!"
+          if rclone lsf "gdrive,root_folder_id=${SOURCE_ROOT}:Rendered_4K60FPS_Master" --include "${SAFE_KEY}*4K60FPS_Master.mp4" 2>/dev/null | grep -q "4K60FPS_Master.mp4"; then
+            echo "Already rendered in Source Rendered_4K60FPS_Master - skipping!"
             echo "skip=true" >> "$GITHUB_OUTPUT"
           else
             echo "skip=false" >> "$GITHUB_OUTPUT"
@@ -116,9 +119,10 @@ jobs:
             --include "*_SEO_meta.json" \
             --drive-chunk-size 128M \
             --ignore-existing \
-            --retries 8 \
+            --retries 10 \
+            --retries-sleep 20s \
             --low-level-retries 15 \
-            --tpslimit 4 --tpslimit-burst 4 \
+            --tpslimit 2 --tpslimit-burst 2 \
             --transfers 1 -v
 
           rclone mkdir "gdrive,root_folder_id=${MASTER_USER_ID}:Mario_3" || true
