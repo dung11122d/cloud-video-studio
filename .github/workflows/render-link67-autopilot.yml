@@ -1,0 +1,223 @@
+name: Direct Cloud-to-Drive 4K60 MAX CINEMA - Link 6 & 7 Photorealistic Autopilot (79 Parades)
+
+on:
+  workflow_dispatch:
+    inputs:
+      wave_size:
+        description: "Number of unrendered 30-min projects per wave (default 6)"
+        required: false
+        default: "6"
+      target_idx:
+        description: "Optional specific project idx (1..79) or empty for auto next wave"
+        required: false
+        default: ""
+  schedule:
+    - cron: "*/45 * * * *"
+
+concurrency:
+  group: parade-link67-photorealistic-autopilot
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  prepare-matrix:
+    runs-on: ubuntu-latest
+    outputs:
+      projects: ${{ steps.set-matrix.outputs.projects }}
+    steps:
+      - name: Checkout Studio Repository
+        uses: actions/checkout@v4
+
+      - name: Install Rclone & Select Next Unrendered Wave
+        id: set-matrix
+        env:
+          GDRIVE_RCLONE_CONF: ${{ secrets.GDRIVE_RCLONE_CONF }}
+          WAVE_SIZE: ${{ inputs.wave_size }}
+          TARGET_IDX: ${{ inputs.target_idx }}
+        run: |
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq rclone
+          mkdir -p ~/.config/rclone
+          echo "$GDRIVE_RCLONE_CONF" > ~/.config/rclone/rclone.conf
+
+          rclone lsf "gdrive,root_folder_id=1GI98SmjM53obBrZOlAKRi3OcdLfbl9Jr:Rendered_4K60_Parade_MAX_CINEMA" --include "*.mp4" 2>/dev/null > done_l6.txt || true
+          rclone lsf "gdrive,root_folder_id=1_Gkv1jKintP4dUM4I2-ggQq0Jq6MLQU0:Rendered_4K60_Parade_MAX_CINEMA" --include "*.mp4" 2>/dev/null > done_l7.txt || true
+
+          python3 - << 'EOF'
+          import json, os
+          from pathlib import Path
+
+          manifest = json.loads(Path("scripts/parade_link67_manifest.json").read_text(encoding="utf-8"))
+          done_l6 = set(x.strip() for x in Path("done_l6.txt").read_text(encoding="utf-8").splitlines() if x.strip())
+          done_l7 = set(x.strip() for x in Path("done_l7.txt").read_text(encoding="utf-8").splitlines() if x.strip())
+
+          t_idx = os.environ.get("TARGET_IDX", "").strip()
+          w_size = int(os.environ.get("WAVE_SIZE") or "6")
+
+          if t_idx:
+              selected = [int(x.strip()) for x in t_idx.split(",") if x.strip()]
+          else:
+              unrendered = []
+              for p in manifest:
+                  done_set = done_l6 if p["master_subfolder"] == "Link_6" else done_l7
+                  expected = f"{p['slug']}_4K60_MAX_CINEMA.mp4"
+                  if expected not in done_set:
+                      unrendered.append(p["idx"])
+              print(f"Total unrendered remaining across Link 6 & 7: {len(unrendered)}/{len(manifest)}")
+              selected = unrendered[:w_size]
+
+          print("Selected wave projects:", selected)
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write(f"projects={json.dumps(selected)}\n")
+          EOF
+
+  render-link67-shards:
+    needs: prepare-matrix
+    if: ${{ needs.prepare-matrix.outputs.projects != '[]' && needs.prepare-matrix.outputs.projects != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 110
+    strategy:
+      fail-fast: false
+      max-parallel: 18
+      matrix:
+        proj: ${{ fromJson(needs.prepare-matrix.outputs.projects) }}
+        shard: [0, 1, 2, 3, 4, 5]
+    steps:
+      - name: Free Runner Disk Space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+
+      - name: Checkout Studio Repository
+        uses: actions/checkout@v4
+
+      - name: Check If Shard Already Rendered
+        id: check_shard
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          SHARD_MP4=$(printf "l67_shard_%02d_%02d.mp4" "${{ matrix.proj }}" "${{ matrix.shard }}")
+          if gh release view parade-4k60-max-cinema --json assets -q ".assets[].name" | grep -q "^${SHARD_MP4}$"; then
+            echo "Shard ${SHARD_MP4} already exists on GitHub Release - skipping!"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install Multimedia Stack
+        if: steps.check_shard.outputs.skip != 'true'
+        run: |
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq ffmpeg rclone python3-pip
+          pip3 install --break-system-packages -q opencv-python-headless numpy gdown yt-dlp
+
+      - name: Render Photorealistic 4K60 Shard ${{ matrix.shard }}/6 for Project ${{ matrix.proj }}
+        if: steps.check_shard.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GDRIVE_RCLONE_CONF: ${{ secrets.GDRIVE_RCLONE_CONF }}
+        run: |
+          set -e
+          mkdir -p ~/.config/rclone
+          echo "$GDRIVE_RCLONE_CONF" > ~/.config/rclone/rclone.conf
+
+          python3 scripts/festival_parade_master_pipeline.py "${{ matrix.proj }}" \
+            --manifest "parade_link67_manifest.json" \
+            --shard-prefix "l67_shard" \
+            --shard-idx "${{ matrix.shard }}" \
+            --num-shards 6
+
+          echo "Uploading rendered shard to GitHub Release..."
+          gh release upload parade-4k60-max-cinema output_parade/l67_shard_* --clobber
+
+  assemble-link67-projects:
+    needs: [prepare-matrix, render-link67-shards]
+    if: ${{ always() && needs.prepare-matrix.outputs.projects != '[]' && needs.prepare-matrix.outputs.projects != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        proj: ${{ fromJson(needs.prepare-matrix.outputs.projects) }}
+    steps:
+      - name: Free Runner Disk Space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+
+      - name: Checkout Studio Repository
+        uses: actions/checkout@v4
+
+      - name: Install Rclone & Headless Stack
+        run: |
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq ffmpeg rclone python3-pip
+          pip3 install --break-system-packages -q opencv-python-headless numpy
+
+      - name: Assemble 4K60 Master, Sync to Drive & Purge Temporary Release Shards
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GDRIVE_RCLONE_CONF: ${{ secrets.GDRIVE_RCLONE_CONF }}
+        run: |
+          set -e
+          IDX="${{ matrix.proj }}"
+          SHARD_PREFIX=$(printf "l67_shard_%02d_" "$IDX")
+          MASTER_USER_ID="1_xWeKmXHbaPW0ztYTSH87wDthK4ysS6A"
+
+          DRIVE_ID=$(python3 -c "import json; m=json.load(open('scripts/parade_link67_manifest.json')); p=next(x for x in m if x['idx']==$IDX); print(p['source_root_id'])")
+          SUBFOLDER=$(python3 -c "import json; m=json.load(open('scripts/parade_link67_manifest.json')); p=next(x for x in m if x['idx']==$IDX); print(p['master_subfolder'])")
+
+          mkdir -p ~/.config/rclone output_parade
+          echo "$GDRIVE_RCLONE_CONF" > ~/.config/rclone/rclone.conf
+
+          ALL_EXIST=true
+          for s in 0 1 2 3 4 5; do
+            S_NAME=$(printf "l67_shard_%02d_%02d.mp4" "$IDX" "$s")
+            if ! gh release view parade-4k60-max-cinema --json assets -q ".assets[].name" | grep -q "^${S_NAME}$"; then
+              echo "Missing shard: $S_NAME"
+              ALL_EXIST=false
+            fi
+          done
+
+          if [ "$ALL_EXIST" != "true" ]; then
+            echo "Not all 6 shards exist for Project $IDX - will retry cleanly in next wave."
+            exit 1
+          fi
+
+          gh release download parade-4k60-max-cinema -p "${SHARD_PREFIX}*" -D output_parade/ --clobber
+
+          python3 scripts/festival_parade_master_pipeline.py "$IDX" \
+            --manifest "parade_link67_manifest.json" \
+            --shard-prefix "l67_shard" \
+            --assemble-shards 6
+
+          rm -f output_parade/${SHARD_PREFIX}*
+
+          echo "Uploading master video to Source Drive (${DRIVE_ID})..."
+          rclone copy output_parade/ "gdrive,root_folder_id=${DRIVE_ID}:Rendered_4K60_Parade_MAX_CINEMA" \
+            --include "*_4K60_MAX_CINEMA.mp4" \
+            --include "*_QA_Report.json" \
+            --include "*_SEO_meta.json" \
+            --drive-chunk-size 128M \
+            --ignore-existing \
+            --retries 10 \
+            --retries-sleep 20s \
+            --low-level-retries 15 \
+            --tpslimit 2 --tpslimit-burst 2 \
+            --transfers 1 --fast-list -v
+
+          rclone mkdir "gdrive,root_folder_id=${MASTER_USER_ID}:${SUBFOLDER}" || true
+          for f in output_parade/*_4K60_MAX_CINEMA.mp4 output_parade/*_QA_Report.json output_parade/*_SEO_meta.json; do
+            [ -e "$f" ] || continue
+            FNAME=$(basename "$f")
+            rclone copyto "gdrive,root_folder_id=${DRIVE_ID}:Rendered_4K60_Parade_MAX_CINEMA/${FNAME}" "gdrive,root_folder_id=${MASTER_USER_ID}:${SUBFOLDER}/${FNAME}" --drive-server-side-across-configs --ignore-existing -v
+          done
+
+          echo "Purging temporary shards for Project $IDX from GitHub Release to stay well below 1000-asset limit..."
+          for s in 0 1 2 3 4 5; do
+            gh release delete-asset parade-4k60-max-cinema $(printf "l67_shard_%02d_%02d.mp4" "$IDX" "$s") -y || true
+            gh release delete-asset parade-4k60-max-cinema $(printf "l67_shard_%02d_%02d.json" "$IDX" "$s") -y || true
+          done
+          echo "Project $IDX completed & synced to ${SUBFOLDER}!"

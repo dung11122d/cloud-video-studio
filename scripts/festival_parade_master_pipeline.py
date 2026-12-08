@@ -250,21 +250,21 @@ def analyze_and_calibrate_scene(clip_path: Path, raw_dur: float, bitrate_kbps: i
         # -------------------------------------------------------------
         # 1. STRICT AI GLITCH & ARTIFACT FILTER (Start & End Trim)
         # -------------------------------------------------------------
-        # Head trim: Cut 0.45s base to discard AI model initial generation seed/freeze
-        st = 0.45
+        # Head trim: Cut 0.55s base to discard AI model initial generation seed/freeze
+        st = 0.55
         for t, lap, d in zip(sampled_times, sharpness, diffs):
-            if t <= 1.4:
-                if d < 3.0 or lap < mean_sharp * 0.65:  # Static freeze or blurry start
+            if t <= 1.5:
+                if d < 3.0 or lap < mean_sharp * 0.66:  # Static freeze or blurry start
                     st = max(st, t + 0.15)
-                elif d > max(24.0, median_diff * 1.9):  # Early warp jump
+                elif d > max(23.0, median_diff * 1.85):  # Early warp jump
                     st = max(st, t + 0.15)
 
-        # Tail trim: AI video diffusion models almost ALWAYS melt/warp in the last 0.8s - 1.2s
-        # Enforce at least 0.85s tail cutoff to guarantee zero melted/distorted limbs
-        et = max(st + 2.8, duration - 0.85)
+        # Tail trim: AI video diffusion models almost ALWAYS melt/warp hands & faces in the last 0.9s - 1.3s
+        # Enforce at least 0.95s tail cutoff for photorealistic anatomy integrity
+        et = max(st + 2.6, duration - 0.95)
         for t, lap, d in reversed(list(zip(sampled_times, sharpness, diffs))):
-            if t >= duration - 2.2:
-                if lap < mean_sharp * 0.62 or d > max(23.0, median_diff * 1.85):
+            if t >= duration - 2.3:
+                if lap < mean_sharp * 0.64 or d > max(22.5, median_diff * 1.80):
                     et = min(et, t - 0.15)
 
         # Detect internal AI morphing/tearing, luma flicker, or severe local blur within (st, et)
@@ -291,62 +291,61 @@ def analyze_and_calibrate_scene(clip_path: Path, raw_dur: float, bitrate_kbps: i
             elif len(bad_times) >= 2:
                 result["drop_scene"] = True
 
-        if mean_sharp < 35.0 or (et - st) < 2.5:
+        if mean_sharp < 38.0 or (et - st) < 2.5:
             result["drop_scene"] = True
 
         result["st"] = round(max(0.0, st), 2)
         result["et"] = round(min(duration, max(st + 2.5, et)), 2)
 
-        # Genre-adaptive Dynamic Pacing for Parade/Festival engagement
-        if median_diff < 5.0:
-            result["pacing_speed"] = 1.14
-        elif median_diff <= 14.0:
-            result["pacing_speed"] = 1.06
-        elif median_diff > 20.0:
-            result["pacing_speed"] = 0.96
+        # Photorealistic Processional Pacing: preserve natural human walking physics (0.98x - 1.03x)
+        if median_diff < 3.8:
+            result["pacing_speed"] = 1.03
+        elif median_diff > 19.5:
+            result["pacing_speed"] = 0.98
         else:
             result["pacing_speed"] = 1.00
 
-        # Adaptive Quality Tier & Compression Recovery based on per-clip Bitrate & Sharpness
+        # Broadcast Camera Optical Calibration (restrained sharpening to avoid digital AI edge halos)
         if bitrate_kbps < 11500 or result["sharpness"] < 180.0:
             result["quality_tier"] = "LOW_BITRATE_RECOVERY"
-            result["hqdn3d"] = "2.0:1.5:3.0:2.2"
-            result["cas_strength"] = 0.56
+            result["hqdn3d"] = "1.6:1.2:2.4:1.8"
+            result["cas_strength"] = 0.36
             result["deband"] = True
         elif bitrate_kbps > 19500 and result["sharpness"] > 320.0:
             result["quality_tier"] = "HIGH_BITRATE_ULTRA_DENSE"
-            result["hqdn3d"] = "1.0:0.8:1.8:1.2"
-            result["cas_strength"] = 0.38
+            result["hqdn3d"] = "0.8:0.6:1.4:1.0"
+            result["cas_strength"] = 0.26
             result["deband"] = False
         else:
             result["quality_tier"] = "BALANCED_HD"
-            result["hqdn3d"] = "1.3:1.0:2.2:1.6"
-            result["cas_strength"] = 0.46
+            result["hqdn3d"] = "1.1:0.8:1.8:1.3"
+            result["cas_strength"] = 0.30
             result["deband"] = False
 
         if dyn_ranges:
             mean_dr = sum(dyn_ranges) / len(dyn_ranges)
             result["dynamic_range"] = round(mean_dr, 1)
             if mean_dr < 115.0:
-                result["contrast"] = 1.08
+                result["contrast"] = 1.04
             elif mean_dr > 185.0:
-                result["contrast"] = 1.02
+                result["contrast"] = 1.01
             else:
-                result["contrast"] = 1.05
+                result["contrast"] = 1.02
 
         if lumas:
             mean_luma = sum(lumas) / len(lumas)
             result["luma"] = round(mean_luma, 1)
-            # Smooth continuous exposure matching toward 124.0 target (prevents scene-to-scene brightness jumps)
-            luma_delta = 124.0 - mean_luma
-            result["gamma"] = round(max(0.93, min(1.14, 1.0 + luma_delta * 0.0018)), 3)
-            result["brightness"] = round(max(-0.025, min(0.035, luma_delta * 0.0004)), 3)
+            # True-to-life broadcast exposure & highlight roll-off toward 120.0 Rec.709 target
+            luma_delta = 120.0 - mean_luma
+            result["gamma"] = round(max(0.92, min(1.10, 0.99 + luma_delta * 0.0016)), 3)
+            result["brightness"] = round(max(-0.022, min(0.028, luma_delta * 0.00035)), 3)
 
         if sats:
             mean_sat = sum(sats) / len(sats)
             result["sat"] = round(mean_sat, 1)
-            sat_delta = 118.0 - mean_sat
-            result["saturation"] = round(max(0.98, min(1.18, 1.08 + sat_delta * 0.0014)), 3)
+            # Tame neon AI over-saturation for authentic Sony FX9 / ARRI skin tones & vestments
+            sat_delta = 112.0 - mean_sat
+            result["saturation"] = round(max(0.93, min(1.06, 1.01 + sat_delta * 0.0010)), 3)
 
         if len(tr_patches) >= 4:
             mean_tr = sum(tr_patches) / len(tr_patches)
@@ -375,18 +374,19 @@ def normalize_parade_scene_worker(args_tuple) -> dict | None:
         speed = 1.0
     cal["pacing_speed"] = speed
 
-    vf_parts = ["scale=1280:720:flags=lanczos"]
+    vf_parts = ["scale=1920:1080:flags=lanczos+accurate_rnd"]
     if abs(speed - 1.0) > 0.01:
         vf_parts.append(f"setpts=PTS/{speed:.4f}")
     if cal["delogo_top_right"]:
-        vf_parts.append("delogo=x=1170:y=14:w=102:h=36")
+        vf_parts.append("delogo=x=1755:y=21:w=153:h=54")
     vf_parts.append(f"hqdn3d={cal['hqdn3d']}")
     if cal.get("deband"):
         vf_parts.append("gradfun=strength=1.4:radius=8")
     vf_parts.extend([
         f"cas=strength={cal['cas_strength']:.2f}",
         f"eq=contrast={cal['contrast']:.2f}:brightness={cal['brightness']:.3f}:saturation={cal['saturation']:.2f}:gamma={cal['gamma']:.2f}",
-        "colorbalance=rs=0.015:bs=-0.015:rh=0.025:gh=0.008:bh=-0.020",
+        "colorbalance=rs=0.008:bs=-0.008:rh=0.014:gh=0.005:bh=-0.012",
+        "noise=c0s=3:c1s=1:allf=t",
         "format=yuv420p"
     ])
     vf_chain = ",".join(vf_parts)
@@ -408,8 +408,8 @@ def normalize_parade_scene_worker(args_tuple) -> dict | None:
             "equalizer=f=8500:width_type=o:width=1.6:g=2.0,"
             "aresample=48000,"
             "aformat=sample_fmts=fltp:channel_layouts=stereo,"
-            "aecho=0.90:0.92:12|19:0.08|0.06,"
-            "extrastereo=m=1.28,"
+            "aecho=0.93:0.95:11|17:0.05|0.04,"
+            "extrastereo=m=1.18,"
             f"acompressor=threshold=-18dB:ratio=2.5:attack=15:release=220:makeup={makeup_db:.1f}dB,"
             "dynaudnorm=f=180:g=15:p=0.90:m=6.0"
         )
@@ -979,7 +979,7 @@ def main():
             batch_tasks.append((global_b_idx, global_total_b, chunk, b_out, 1.0, prev_item))
 
         rendered_batches = []
-        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
             for b_idx, b_out, b_dur in pool.map(render_4k60_batch_worker, batch_tasks):
                 rendered_batches.append((b_idx, b_out, b_dur))
                 print(f"   ✔️ 4K60 Batch {len(rendered_batches)}/{total_batches} complete ({b_dur:.2f}s)", flush=True)
@@ -1043,10 +1043,10 @@ def main():
     final_mp4 = out_dir / f"{slug}_4K60_MAX_CINEMA.mp4"
     fade_out_st = max(0.0, total_dur - 4.0)
     bgm_filter = (
-        f"[0:a]volume=0.92,asplit=2[orig_main][orig_sc];"
+        f"[0:a]volume=0.95,asplit=2[orig_main][orig_sc];"
         f"[1:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
-        f"volume=0.24,afade=t=in:st=0:d=3.0,afade=t=out:st={fade_out_st:.2f}:d=4.0[bgm_raw];"
-        f"[bgm_raw][orig_sc]sidechaincompress=threshold=0.035:ratio=3.2:attack=25:release=380[bgm_ducked];"
+        f"volume=0.10,afade=t=in:st=0:d=3.0,afade=t=out:st={fade_out_st:.2f}:d=4.0[bgm_raw];"
+        f"[bgm_raw][orig_sc]sidechaincompress=threshold=0.025:ratio=4.5:attack=20:release=450[bgm_ducked];"
         f"[orig_main][bgm_ducked]amix=inputs=2:duration=first:dropout_transition=2:normalize=0,"
         f"loudnorm=I=-14.0:TP=-1.0:LRA=9.0[final_a]"
     )
