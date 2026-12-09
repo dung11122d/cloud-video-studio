@@ -44,8 +44,10 @@ jobs:
           mkdir -p ~/.config/rclone
           echo "$GDRIVE_RCLONE_CONF" > ~/.config/rclone/rclone.conf
 
-          rclone lsf "gdrive,root_folder_id=1GI98SmjM53obBrZOlAKRi3OcdLfbl9Jr:Rendered_4K60_Parade_MAX_CINEMA" --include "*.mp4" 2>/dev/null > done_l6.txt || true
-          rclone lsf "gdrive,root_folder_id=1_Gkv1jKintP4dUM4I2-ggQq0Jq6MLQU0:Rendered_4K60_Parade_MAX_CINEMA" --include "*.mp4" 2>/dev/null > done_l7.txt || true
+          rclone lsf "gdrive,root_folder_id=1GI98SmjM53obBrZOlAKRi3OcdLfbl9Jr:Rendered_4K60_Parade_MAX_CINEMA" --include "*_QA_Report.json" --include "*.mp4" 2>/dev/null > done_l6.txt || true
+          rclone lsf "gdrive,root_folder_id=1_Gkv1jKintP4dUM4I2-ggQq0Jq6MLQU0:Rendered_4K60_Parade_MAX_CINEMA" --include "*_QA_Report.json" --include "*.mp4" 2>/dev/null > done_l7.txt || true
+          rclone lsf "gdrive,root_folder_id=1_xWeKmXHbaPW0ztYTSH87wDthK4ysS6A:Link_6" --include "*.mp4" 2>/dev/null >> done_l6.txt || true
+          rclone lsf "gdrive,root_folder_id=1_xWeKmXHbaPW0ztYTSH87wDthK4ysS6A:Link_7" --include "*.mp4" 2>/dev/null >> done_l7.txt || true
 
           python3 - << 'EOF'
           import json, os
@@ -64,8 +66,9 @@ jobs:
               unrendered = []
               for p in manifest:
                   done_set = done_l6 if p["master_subfolder"] == "Link_6" else done_l7
-                  expected = f"{p['slug']}_4K60_MAX_CINEMA.mp4"
-                  if expected not in done_set:
+                  expected_mp4 = f"{p['slug']}_4K60_MAX_CINEMA.mp4"
+                  expected_qa = f"{p['slug']}_QA_Report.json"
+                  if expected_mp4 not in done_set and expected_qa not in done_set:
                       unrendered.append(p["idx"])
               print(f"Total unrendered remaining across Link 6 & 7: {len(unrendered)}/{len(manifest)}")
               selected = unrendered[:w_size]
@@ -196,8 +199,9 @@ jobs:
 
           rm -f output_parade/${SHARD_PREFIX}*
 
-          echo "Uploading master video to Source Drive (${DRIVE_ID})..."
-          rclone copy output_parade/ "gdrive,root_folder_id=${DRIVE_ID}:Rendered_4K60_Parade_MAX_CINEMA" \
+          echo "Uploading single master copy directly to Master Folder (${MASTER_USER_ID}:${SUBFOLDER}) to save 50% Drive storage..."
+          rclone mkdir "gdrive,root_folder_id=${MASTER_USER_ID}:${SUBFOLDER}" || true
+          rclone copy output_parade/ "gdrive,root_folder_id=${MASTER_USER_ID}:${SUBFOLDER}" \
             --include "*_4K60_MAX_CINEMA.mp4" \
             --include "*_QA_Report.json" \
             --include "*_SEO_meta.json" \
@@ -209,12 +213,13 @@ jobs:
             --tpslimit 2 --tpslimit-burst 2 \
             --transfers 1 --fast-list -v
 
-          rclone mkdir "gdrive,root_folder_id=${MASTER_USER_ID}:${SUBFOLDER}" || true
-          for f in output_parade/*_4K60_MAX_CINEMA.mp4 output_parade/*_QA_Report.json output_parade/*_SEO_meta.json; do
-            [ -e "$f" ] || continue
-            FNAME=$(basename "$f")
-            rclone copyto "gdrive,root_folder_id=${DRIVE_ID}:Rendered_4K60_Parade_MAX_CINEMA/${FNAME}" "gdrive,root_folder_id=${MASTER_USER_ID}:${SUBFOLDER}/${FNAME}" --drive-server-side-across-configs --ignore-existing -v
-          done
+          echo "Recording lightweight QA/SEO completion markers (20 KB) in Source Drive (${DRIVE_ID})..."
+          rclone copy output_parade/ "gdrive,root_folder_id=${DRIVE_ID}:Rendered_4K60_Parade_MAX_CINEMA" \
+            --include "*_QA_Report.json" \
+            --include "*_SEO_meta.json" \
+            --ignore-existing \
+            --tpslimit 2 --tpslimit-burst 2 \
+            --transfers 1 -v
 
           echo "Purging temporary shards for Project $IDX from GitHub Release to stay well below 1000-asset limit..."
           for s in 0 1 2 3 4 5; do

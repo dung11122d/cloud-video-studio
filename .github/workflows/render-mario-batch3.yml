@@ -84,8 +84,8 @@ jobs:
           SOURCE_ROOT=$(python3 -c 'import json; m=json.load(open("scripts/mario_batch3_manifest.json")); print(m["${{ matrix.project }}"]["source_root_id"])')
           echo "source_root=$SOURCE_ROOT" >> "$GITHUB_OUTPUT"
           SAFE_KEY=$(echo "${{ matrix.project }}" | sed 's/[^a-zA-Z0-9._-]/_/g')
-          if rclone lsf "gdrive,root_folder_id=${SOURCE_ROOT}:Rendered_4K60FPS_Master" --include "${SAFE_KEY}*4K60FPS_Master.mp4" 2>/dev/null | grep -q "4K60FPS_Master.mp4"; then
-            echo "Already rendered in Source Rendered_4K60FPS_Master - skipping!"
+          if rclone lsf "gdrive,root_folder_id=${SOURCE_ROOT}:Rendered_4K60FPS_Master" --include "${SAFE_KEY}*_QA_Report.json" --include "${SAFE_KEY}*4K60FPS_Master.mp4" 2>/dev/null | grep -qE "(4K60FPS_Master\.mp4|_QA_Report\.json)"; then
+            echo "Already rendered - skipping!"
             echo "skip=true" >> "$GITHUB_OUTPUT"
           else
             echo "skip=false" >> "$GITHUB_OUTPUT"
@@ -113,7 +113,8 @@ jobs:
           SOURCE_FOLDER_ID: ${{ steps.check_existing.outputs.source_root }}
           MASTER_USER_ID: '1_xWeKmXHbaPW0ztYTSH87wDthK4ysS6A'
         run: |
-          rclone copy output/ "gdrive,root_folder_id=${SOURCE_FOLDER_ID}:Rendered_4K60FPS_Master" \
+          rclone mkdir "gdrive,root_folder_id=${MASTER_USER_ID}:Mario_3" || true
+          rclone copy output/ "gdrive,root_folder_id=${MASTER_USER_ID}:Mario_3" \
             --include "*.mp4" \
             --include "*_QA_Report.json" \
             --include "*_SEO_meta.json" \
@@ -125,9 +126,9 @@ jobs:
             --tpslimit 2 --tpslimit-burst 2 \
             --transfers 1 -v
 
-          rclone mkdir "gdrive,root_folder_id=${MASTER_USER_ID}:Mario_3" || true
-          for f in output/*.mp4 output/*_QA_Report.json output/*_SEO_meta.json; do
-            [ -e "$f" ] || continue
-            FNAME=$(basename "$f")
-            rclone copyto "gdrive,root_folder_id=${SOURCE_FOLDER_ID}:Rendered_4K60FPS_Master/${FNAME}" "gdrive,root_folder_id=${MASTER_USER_ID}:Mario_3/${FNAME}" --drive-server-side-across-configs --ignore-existing -v
-          done
+          rclone copy output/ "gdrive,root_folder_id=${SOURCE_FOLDER_ID}:Rendered_4K60FPS_Master" \
+            --include "*_QA_Report.json" \
+            --include "*_SEO_meta.json" \
+            --ignore-existing \
+            --tpslimit 2 --tpslimit-burst 2 \
+            --transfers 1 -v
