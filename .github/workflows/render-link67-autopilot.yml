@@ -11,8 +11,9 @@ on:
         description: "Optional specific project idx (1..79) or empty for auto next wave"
         required: false
         default: ""
-  schedule:
-    - cron: "*/45 * * * *"
+  # Paused cron temporarily until Google Drive storage quota (4.508 TiB / 15 GiB) is restored or switched
+  # schedule:
+  #   - cron: "*/45 * * * *"
 
 concurrency:
   group: parade-link67-photorealistic-autopilot
