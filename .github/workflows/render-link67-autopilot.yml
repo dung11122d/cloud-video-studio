@@ -11,9 +11,8 @@ on:
         description: "Optional specific project idx (1..79) or empty for auto next wave"
         required: false
         default: ""
-  # Paused cron temporarily until Google Drive storage quota (4.508 TiB / 15 GiB) is restored or switched
-  # schedule:
-  #   - cron: "*/45 * * * *"
+  schedule:
+    - cron: "*/45 * * * *"
 
 concurrency:
   group: parade-link67-photorealistic-autopilot
@@ -44,10 +43,9 @@ jobs:
           mkdir -p ~/.config/rclone
           echo "$GDRIVE_RCLONE_CONF" > ~/.config/rclone/rclone.conf
 
-          rclone lsf "gdrive,root_folder_id=1GI98SmjM53obBrZOlAKRi3OcdLfbl9Jr:Rendered_4K60_Parade_MAX_CINEMA" --include "*_QA_Report.json" --include "*.mp4" 2>/dev/null > done_l6.txt || true
-          rclone lsf "gdrive,root_folder_id=1_Gkv1jKintP4dUM4I2-ggQq0Jq6MLQU0:Rendered_4K60_Parade_MAX_CINEMA" --include "*_QA_Report.json" --include "*.mp4" 2>/dev/null > done_l7.txt || true
-          rclone lsf "gdrive,root_folder_id=1_xWeKmXHbaPW0ztYTSH87wDthK4ysS6A:Link_6" --include "*.mp4" 2>/dev/null >> done_l6.txt || true
-          rclone lsf "gdrive,root_folder_id=1_xWeKmXHbaPW0ztYTSH87wDthK4ysS6A:Link_7" --include "*.mp4" 2>/dev/null >> done_l7.txt || true
+          MASTER_USER_ID="1QepPQ78wmcTm4ULajQO5HaAmGhdFHuV8"
+          rclone lsf "gdrive,root_folder_id=${MASTER_USER_ID}:Link_6" --include "*_QA_Report.json" --include "*.mp4" 2>/dev/null > done_l6.txt || true
+          rclone lsf "gdrive,root_folder_id=${MASTER_USER_ID}:Link_7" --include "*_QA_Report.json" --include "*.mp4" 2>/dev/null > done_l7.txt || true
 
           python3 - << 'EOF'
           import json, os
@@ -168,9 +166,8 @@ jobs:
           set -e
           IDX="${{ matrix.proj }}"
           SHARD_PREFIX=$(printf "l67_shard_%02d_" "$IDX")
-          MASTER_USER_ID="1_xWeKmXHbaPW0ztYTSH87wDthK4ysS6A"
+          MASTER_USER_ID="1QepPQ78wmcTm4ULajQO5HaAmGhdFHuV8"
 
-          DRIVE_ID=$(python3 -c "import json; m=json.load(open('scripts/parade_link67_manifest.json')); p=next(x for x in m if x['idx']==$IDX); print(p['source_root_id'])")
           SUBFOLDER=$(python3 -c "import json; m=json.load(open('scripts/parade_link67_manifest.json')); p=next(x for x in m if x['idx']==$IDX); print(p['master_subfolder'])")
 
           mkdir -p ~/.config/rclone output_parade
@@ -199,7 +196,7 @@ jobs:
 
           rm -f output_parade/${SHARD_PREFIX}*
 
-          echo "Uploading single master copy directly to Master Folder (${MASTER_USER_ID}:${SUBFOLDER}) to save 50% Drive storage..."
+          echo "Uploading single master copy + QA/SEO metadata directly to Master Folder (${MASTER_USER_ID}:${SUBFOLDER})..."
           rclone mkdir "gdrive,root_folder_id=${MASTER_USER_ID}:${SUBFOLDER}" || true
           rclone copy output_parade/ "gdrive,root_folder_id=${MASTER_USER_ID}:${SUBFOLDER}" \
             --include "*_4K60_MAX_CINEMA.mp4" \
@@ -212,14 +209,6 @@ jobs:
             --low-level-retries 15 \
             --tpslimit 2 --tpslimit-burst 2 \
             --transfers 1 --fast-list -v
-
-          echo "Recording lightweight QA/SEO completion markers (20 KB) in Source Drive (${DRIVE_ID})..."
-          rclone copy output_parade/ "gdrive,root_folder_id=${DRIVE_ID}:Rendered_4K60_Parade_MAX_CINEMA" \
-            --include "*_QA_Report.json" \
-            --include "*_SEO_meta.json" \
-            --ignore-existing \
-            --tpslimit 2 --tpslimit-burst 2 \
-            --transfers 1 -v
 
           echo "Purging temporary shards for Project $IDX from GitHub Release to stay well below 1000-asset limit..."
           for s in 0 1 2 3 4 5; do
