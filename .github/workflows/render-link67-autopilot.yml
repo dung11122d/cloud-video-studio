@@ -20,7 +20,7 @@ concurrency:
 
 permissions:
   contents: write
-  actions: read
+  actions: write
 
 jobs:
   prepare-matrix:
@@ -44,8 +44,8 @@ jobs:
           echo "$GDRIVE_RCLONE_CONF" > ~/.config/rclone/rclone.conf
 
           MASTER_USER_ID="1QepPQ78wmcTm4ULajQO5HaAmGhdFHuV8"
-          rclone lsf "gdrive,root_folder_id=${MASTER_USER_ID}:Link_6" --include "*_QA_Report.json" --include "*.mp4" 2>/dev/null > done_l6.txt || true
-          rclone lsf "gdrive,root_folder_id=${MASTER_USER_ID}:Link_7" --include "*_QA_Report.json" --include "*.mp4" 2>/dev/null > done_l7.txt || true
+          rclone lsf "gdrive,root_folder_id=${MASTER_USER_ID}:Link_6" --include "*.mp4" 2>/dev/null > done_l6.txt || true
+          rclone lsf "gdrive,root_folder_id=${MASTER_USER_ID}:Link_7" --include "*.mp4" 2>/dev/null > done_l7.txt || true
 
           python3 - << 'EOF'
           import json, os
@@ -65,10 +65,9 @@ jobs:
               for p in manifest:
                   done_set = done_l6 if p["master_subfolder"] == "Link_6" else done_l7
                   expected_mp4 = f"{p['slug']}_4K60_MAX_CINEMA.mp4"
-                  expected_qa = f"{p['slug']}_QA_Report.json"
-                  if expected_mp4 not in done_set and expected_qa not in done_set:
+                  if expected_mp4 not in done_set:
                       unrendered.append(p["idx"])
-              print(f"Total unrendered remaining across Link 6 & 7: {len(unrendered)}/{len(manifest)}")
+              print(f"Total unrendered MP4 remaining across Link 6 & 7: {len(unrendered)}/{len(manifest)}")
               selected = unrendered[:w_size]
 
           print("Selected wave projects:", selected)
@@ -196,19 +195,42 @@ jobs:
 
           rm -f output_parade/${SHARD_PREFIX}*
 
-          echo "Uploading single master copy + QA/SEO metadata directly to Master Folder (${MASTER_USER_ID}:${SUBFOLDER})..."
+          echo "Uploading MP4 FIRST (throttled & cooled down against Google 429) to Master Folder (${MASTER_USER_ID}:${SUBFOLDER})..."
           rclone mkdir "gdrive,root_folder_id=${MASTER_USER_ID}:${SUBFOLDER}" || true
+
+          UPLOAD_OK=false
+          for attempt in 1 2 3 4; do
+            echo "Upload attempt ${attempt}/4..."
+            if rclone copy output_parade/ "gdrive,root_folder_id=${MASTER_USER_ID}:${SUBFOLDER}" \
+              --include "*_4K60_MAX_CINEMA.mp4" \
+              --drive-chunk-size 64M \
+              --bwlimit 24M \
+              --ignore-existing \
+              --retries 4 \
+              --retries-sleep 30s \
+              --low-level-retries 10 \
+              --tpslimit 1 --tpslimit-burst 1 \
+              --transfers 1 --fast-list -v; then
+              UPLOAD_OK=true
+              break
+            fi
+            echo "Attempt ${attempt} hit rate limit / error - cooling down 120s before retry..."
+            sleep 120
+          done
+
+          if [ "$UPLOAD_OK" != "true" ]; then
+            echo "ERROR: MP4 upload failed after 4 attempts! Keeping shards intact for next wave."
+            exit 1
+          fi
+
+          echo "MP4 uploaded cleanly! Now uploading QA/SEO metadata..."
           rclone copy output_parade/ "gdrive,root_folder_id=${MASTER_USER_ID}:${SUBFOLDER}" \
-            --include "*_4K60_MAX_CINEMA.mp4" \
             --include "*_QA_Report.json" \
             --include "*_SEO_meta.json" \
-            --drive-chunk-size 128M \
             --ignore-existing \
-            --retries 10 \
-            --retries-sleep 20s \
-            --low-level-retries 15 \
-            --tpslimit 2 --tpslimit-burst 2 \
-            --transfers 1 --fast-list -v
+            --retries 5 --retries-sleep 20s \
+            --tpslimit 1 --tpslimit-burst 1 \
+            --transfers 1 -v
 
           echo "Purging temporary shards for Project $IDX from GitHub Release to stay well below 1000-asset limit..."
           for s in 0 1 2 3 4 5; do
@@ -216,3 +238,48 @@ jobs:
             gh release delete-asset parade-4k60-max-cinema $(printf "l67_shard_%02d_%02d.json" "$IDX" "$s") -y || true
           done
           echo "Project $IDX completed & synced to ${SUBFOLDER}!"
+
+  trigger-next-wave:
+    needs: [prepare-matrix, assemble-link67-projects]
+    if: ${{ always() && needs.prepare-matrix.outputs.projects != '[]' && needs.prepare-matrix.outputs.projects != '' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Studio Repository
+        uses: actions/checkout@v4
+
+      - name: Install Rclone & Auto-Chain Next Wave If Needed
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GDRIVE_RCLONE_CONF: ${{ secrets.GDRIVE_RCLONE_CONF }}
+        run: |
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq rclone
+          mkdir -p ~/.config/rclone
+          echo "$GDRIVE_RCLONE_CONF" > ~/.config/rclone/rclone.conf
+
+          MASTER_USER_ID="1QepPQ78wmcTm4ULajQO5HaAmGhdFHuV8"
+          rclone lsf "gdrive,root_folder_id=${MASTER_USER_ID}:Link_6" --include "*.mp4" 2>/dev/null > done_l6.txt || true
+          rclone lsf "gdrive,root_folder_id=${MASTER_USER_ID}:Link_7" --include "*.mp4" 2>/dev/null > done_l7.txt || true
+
+          REMAIN=$(python3 - << 'EOF'
+          import json
+          from pathlib import Path
+          manifest = json.loads(Path("scripts/parade_link67_manifest.json").read_text(encoding="utf-8"))
+          done_l6 = set(x.strip() for x in Path("done_l6.txt").read_text(encoding="utf-8").splitlines() if x.strip())
+          done_l7 = set(x.strip() for x in Path("done_l7.txt").read_text(encoding="utf-8").splitlines() if x.strip())
+          rem = [p["idx"] for p in manifest if f"{p['slug']}_4K60_MAX_CINEMA.mp4" not in (done_l6 if p["master_subfolder"] == "Link_6" else done_l7)]
+          print(len(rem))
+          EOF
+          )
+          echo "Remaining unrendered Link 6 & 7 MP4s: $REMAIN"
+          if [ "$REMAIN" -gt 0 ]; then
+            QUEUED=$(gh run list --workflow render-link67-autopilot.yml --status queued --json databaseId -q 'length')
+            if [ "$QUEUED" -eq 0 ]; then
+              gh workflow run render-link67-autopilot.yml -f wave_size=6
+              echo "Chained next wave cleanly!"
+            else
+              echo "Next wave already queued ($QUEUED) - skipping duplicate trigger."
+            fi
+          else
+            echo "ALL 79 LINK 6 & 7 PROJECTS COMPLETED!"
+          fi

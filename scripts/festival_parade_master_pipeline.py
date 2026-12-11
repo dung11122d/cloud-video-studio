@@ -903,9 +903,9 @@ def main():
         has_lead_in = False
         if shard_idx is not None and num_shards is not None:
             all_batches = [all_scenes[i:i + BATCH_SIZE] for i in range(0, len(all_scenes), BATCH_SIZE)]
-            b_per_shard = max(1, (len(all_batches) + num_shards - 1) // num_shards)
-            start_b = shard_idx * b_per_shard
-            end_b = min(len(all_batches), (shard_idx + 1) * b_per_shard)
+            q_b, r_b = divmod(len(all_batches), num_shards)
+            start_b = shard_idx * q_b + min(shard_idx, r_b)
+            end_b = start_b + q_b + (1 if shard_idx < r_b else 0)
             shard_batches = all_batches[start_b:end_b]
             scenes = [s for b in shard_batches for s in b]
             if start_b > 0 and all_batches[start_b - 1]:
@@ -936,7 +936,7 @@ def main():
                     downloaded.append(res)
         downloaded.sort(key=lambda x: x[0])
         print(f"   ✔️ Downloaded {len(downloaded)}/{len(scenes)} scenes in {time.time() - t0:.1f}s", flush=True)
-        min_req = 3 if shard_idx is not None else 25
+        min_req = min(len(scenes), 3 if shard_idx is not None else 25)
         if len(downloaded) < min_req:
             raise RuntimeError(f"Incomplete download: only {len(downloaded)}/{len(scenes)} scenes retrieved.")
 

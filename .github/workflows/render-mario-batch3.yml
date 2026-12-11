@@ -84,8 +84,8 @@ jobs:
           SOURCE_ROOT=$(python3 -c 'import json; m=json.load(open("scripts/mario_batch3_manifest.json")); print(m["${{ matrix.project }}"]["source_root_id"])')
           echo "source_root=$SOURCE_ROOT" >> "$GITHUB_OUTPUT"
           SAFE_KEY=$(echo "${{ matrix.project }}" | sed 's/[^a-zA-Z0-9._-]/_/g')
-          if { rclone lsf "gdrive,root_folder_id=${MASTER_USER_ID}:Mario_3" --include "${SAFE_KEY}*_QA_Report.json" --include "${SAFE_KEY}*4K60FPS_Master.mp4" 2>/dev/null; rclone lsf "gdrive,root_folder_id=${SOURCE_ROOT}:Rendered_4K60FPS_Master" --include "${SAFE_KEY}*_QA_Report.json" --include "${SAFE_KEY}*4K60FPS_Master.mp4" 2>/dev/null; } | grep -qE "(4K60FPS_Master\.mp4|_QA_Report\.json)"; then
-            echo "Already rendered - skipping!"
+          if rclone lsf "gdrive,root_folder_id=${MASTER_USER_ID}:Mario_3" --include "${SAFE_KEY}*4K60FPS_Master.mp4" 2>/dev/null | grep -q "4K60FPS_Master.mp4"; then
+            echo "Already rendered in New Master Mario_3 - skipping!"
             echo "skip=true" >> "$GITHUB_OUTPUT"
           else
             echo "skip=false" >> "$GITHUB_OUTPUT"
@@ -112,15 +112,30 @@ jobs:
         env:
           MASTER_USER_ID: '1QepPQ78wmcTm4ULajQO5HaAmGhdFHuV8'
         run: |
+          set -e
           rclone mkdir "gdrive,root_folder_id=${MASTER_USER_ID}:Mario_3" || true
+          UPLOAD_OK=false
+          for attempt in 1 2 3 4; do
+            if rclone copy output/ "gdrive,root_folder_id=${MASTER_USER_ID}:Mario_3" \
+              --include "*.mp4" \
+              --drive-chunk-size 64M \
+              --bwlimit 24M \
+              --ignore-existing \
+              --retries 4 \
+              --retries-sleep 30s \
+              --low-level-retries 10 \
+              --tpslimit 1 --tpslimit-burst 1 \
+              --transfers 1 -v; then
+              UPLOAD_OK=true
+              break
+            fi
+            sleep 120
+          done
+          [ "$UPLOAD_OK" = "true" ]
           rclone copy output/ "gdrive,root_folder_id=${MASTER_USER_ID}:Mario_3" \
-            --include "*.mp4" \
             --include "*_QA_Report.json" \
             --include "*_SEO_meta.json" \
-            --drive-chunk-size 128M \
             --ignore-existing \
-            --retries 10 \
-            --retries-sleep 20s \
-            --low-level-retries 15 \
-            --tpslimit 2 --tpslimit-burst 2 \
+            --retries 5 --retries-sleep 20s \
+            --tpslimit 1 --tpslimit-burst 1 \
             --transfers 1 -v
