@@ -46,14 +46,20 @@ jobs:
           MASTER_USER_ID="1QepPQ78wmcTm4ULajQO5HaAmGhdFHuV8"
           rclone lsf "gdrive,root_folder_id=${MASTER_USER_ID}:Link_6" --include "*.mp4" 2>/dev/null > done_l6.txt || true
           rclone lsf "gdrive,root_folder_id=${MASTER_USER_ID}:Link_7" --include "*.mp4" 2>/dev/null > done_l7.txt || true
+          gh release view parade-4k60-ready --json assets -q ".assets[].name" 2>/dev/null > ready_assets.txt || true
 
           python3 - << 'EOF'
-          import json, os
+          import json, os, re
           from pathlib import Path
 
           manifest = json.loads(Path("scripts/parade_link67_manifest.json").read_text(encoding="utf-8"))
           done_l6 = set(x.strip() for x in Path("done_l6.txt").read_text(encoding="utf-8").splitlines() if x.strip())
           done_l7 = set(x.strip() for x in Path("done_l7.txt").read_text(encoding="utf-8").splitlines() if x.strip())
+          staged_idx = set()
+          for ln in Path("ready_assets.txt").read_text(encoding="utf-8").splitlines():
+              m = re.match(r"l67_ready_(\d+)__meta\.json$", ln.strip())
+              if m:
+                  staged_idx.add(int(m.group(1)))
 
           t_idx = os.environ.get("TARGET_IDX", "").strip()
           w_size = int(os.environ.get("WAVE_SIZE") or "6")
@@ -65,9 +71,9 @@ jobs:
               for p in manifest:
                   done_set = done_l6 if p["master_subfolder"] == "Link_6" else done_l7
                   expected_mp4 = f"{p['slug']}_4K60_MAX_CINEMA.mp4"
-                  if expected_mp4 not in done_set:
+                  if expected_mp4 not in done_set and p["idx"] not in staged_idx:
                       unrendered.append(p["idx"])
-              print(f"Total unrendered MP4 remaining across Link 6 & 7: {len(unrendered)}/{len(manifest)}")
+              print(f"Remaining (not on Drive & not staged): {len(unrendered)}/{len(manifest)} (staged={len(staged_idx)})")
               selected = unrendered[:w_size]
 
           print("Selected wave projects:", selected)
@@ -140,7 +146,7 @@ jobs:
     timeout-minutes: 240
     strategy:
       fail-fast: false
-      max-parallel: 1
+      max-parallel: 3
       matrix:
         proj: ${{ fromJson(needs.prepare-matrix.outputs.projects) }}
     steps:
@@ -195,49 +201,59 @@ jobs:
 
           rm -f output_parade/${SHARD_PREFIX}*
 
-          echo "Uploading MP4 FIRST (throttled & cooled down against Google 429) to Master Folder (${MASTER_USER_ID}:${SUBFOLDER})..."
-          rclone mkdir "gdrive,root_folder_id=${MASTER_USER_ID}:${SUBFOLDER}" || true
-
-          UPLOAD_OK=false
-          for attempt in 1 2 3 4; do
-            echo "Upload attempt ${attempt}/4..."
-            if rclone copy output_parade/ "gdrive,root_folder_id=${MASTER_USER_ID}:${SUBFOLDER}" \
-              --include "*_4K60_MAX_CINEMA.mp4" \
-              --drive-chunk-size 64M \
-              --bwlimit 24M \
-              --ignore-existing \
-              --retries 4 \
-              --retries-sleep 30s \
-              --low-level-retries 10 \
-              --tpslimit 1 --tpslimit-burst 1 \
-              --transfers 1 --fast-list -v; then
-              UPLOAD_OK=true
-              break
-            fi
-            echo "Attempt ${attempt} hit rate limit / error - cooling down 120s before retry..."
-            sleep 120
-          done
-
-          if [ "$UPLOAD_OK" != "true" ]; then
-            echo "ERROR: MP4 upload failed after 4 attempts! Keeping shards intact for next wave."
-            exit 1
+          MP4_FILE=$(ls output_parade/*_4K60_MAX_CINEMA.mp4 | head -n 1)
+          QA_FILE=$(ls output_parade/*_QA_Report.json | head -n 1)
+          SEO_FILE=$(ls output_parade/*_SEO_meta.json | head -n 1)
+          TARGET_FOLDER_ID="1lHhjnj0zEkR5H3aGe0UckAFAxh8mj8F1"
+          if [ "$SUBFOLDER" = "Link_7" ]; then
+            TARGET_FOLDER_ID="1kyf9cH8N6zAoSWa1byCronECKN1RxSN7"
           fi
 
-          echo "MP4 uploaded cleanly! Now uploading QA/SEO metadata..."
-          rclone copy output_parade/ "gdrive,root_folder_id=${MASTER_USER_ID}:${SUBFOLDER}" \
-            --include "*_QA_Report.json" \
-            --include "*_SEO_meta.json" \
-            --ignore-existing \
-            --retries 5 --retries-sleep 20s \
-            --tpslimit 1 --tpslimit-burst 1 \
-            --transfers 1 -v
+          echo "Attempting byte-resumable 256MB-chunk Drive API upload to ${SUBFOLDER} (${TARGET_FOLDER_ID})..."
+          if python3 scripts/upload_resumable_gdrive.py "$MP4_FILE" "$TARGET_FOLDER_ID"; then
+            echo "Direct Drive API upload succeeded! Uploading QA/SEO JSON..."
+            [ -n "$QA_FILE" ] && python3 scripts/upload_resumable_gdrive.py "$QA_FILE" "$TARGET_FOLDER_ID" || true
+            [ -n "$SEO_FILE" ] && python3 scripts/upload_resumable_gdrive.py "$SEO_FILE" "$TARGET_FOLDER_ID" || true
+          else
+            echo "Drive API throttled from Azure IP - staging finished 4K60 master to parade-4k60-ready for clean-IP relay!"
+            STAGE_DIR="stage_${IDX}"
+            mkdir -p "$STAGE_DIR"
+            PREFIX=$(printf "l67_ready_%02d__" "$IDX")
+            split -b 1800M -d -a 2 "$MP4_FILE" "${STAGE_DIR}/${PREFIX}part_"
+            [ -n "$QA_FILE" ] && cp "$QA_FILE" "${STAGE_DIR}/${PREFIX}qa.json"
+            [ -n "$SEO_FILE" ] && cp "$SEO_FILE" "${STAGE_DIR}/${PREFIX}seo.json"
 
-          echo "Purging temporary shards for Project $IDX from GitHub Release to stay well below 1000-asset limit..."
+            MP4_BASE=$(basename "$MP4_FILE")
+            QA_BASE=$(basename "$QA_FILE")
+            SEO_BASE=$(basename "$SEO_FILE")
+            MP4_SIZE=$(stat -c %s "$MP4_FILE")
+            PARTS_JSON=$(python3 -c "import glob, json, os; print(json.dumps(sorted(os.path.basename(x) for x in glob.glob('${STAGE_DIR}/${PREFIX}part_*'))))")
+            python3 - << EOF
+import json
+meta = {
+    "idx": int("${IDX}"),
+    "subfolder": "${SUBFOLDER}",
+    "target_folder_id": "${TARGET_FOLDER_ID}",
+    "mp4_name": "${MP4_BASE}",
+    "mp4_size": int("${MP4_SIZE}"),
+    "qa_name": "${QA_BASE}",
+    "seo_name": "${SEO_BASE}",
+    "parts": ${PARTS_JSON},
+}
+open("${STAGE_DIR}/${PREFIX}meta.json", "w").write(json.dumps(meta, indent=2))
+EOF
+            gh release upload parade-4k60-ready "${STAGE_DIR}/${PREFIX}"* --clobber
+            gh release view parade-4k60-ready --json assets -q ".assets[].name" | grep -q "^${PREFIX}meta\.json$"
+            rm -rf "$STAGE_DIR"
+            echo "Staged finished master ${MP4_BASE} cleanly on parade-4k60-ready!"
+          fi
+
+          echo "Purging temporary shards for Project $IDX from parade-4k60-max-cinema..."
           for s in 0 1 2 3 4 5; do
             gh release delete-asset parade-4k60-max-cinema $(printf "l67_shard_%02d_%02d.mp4" "$IDX" "$s") -y || true
             gh release delete-asset parade-4k60-max-cinema $(printf "l67_shard_%02d_%02d.json" "$IDX" "$s") -y || true
           done
-          echo "Project $IDX completed & synced to ${SUBFOLDER}!"
+          echo "Project $IDX completed!"
 
   trigger-next-wave:
     needs: [prepare-matrix, assemble-link67-projects]
@@ -260,18 +276,24 @@ jobs:
           MASTER_USER_ID="1QepPQ78wmcTm4ULajQO5HaAmGhdFHuV8"
           rclone lsf "gdrive,root_folder_id=${MASTER_USER_ID}:Link_6" --include "*.mp4" 2>/dev/null > done_l6.txt || true
           rclone lsf "gdrive,root_folder_id=${MASTER_USER_ID}:Link_7" --include "*.mp4" 2>/dev/null > done_l7.txt || true
+          gh release view parade-4k60-ready --json assets -q ".assets[].name" 2>/dev/null > ready_assets.txt || true
 
           REMAIN=$(python3 - << 'EOF'
-          import json
+          import json, re
           from pathlib import Path
           manifest = json.loads(Path("scripts/parade_link67_manifest.json").read_text(encoding="utf-8"))
           done_l6 = set(x.strip() for x in Path("done_l6.txt").read_text(encoding="utf-8").splitlines() if x.strip())
           done_l7 = set(x.strip() for x in Path("done_l7.txt").read_text(encoding="utf-8").splitlines() if x.strip())
-          rem = [p["idx"] for p in manifest if f"{p['slug']}_4K60_MAX_CINEMA.mp4" not in (done_l6 if p["master_subfolder"] == "Link_6" else done_l7)]
+          staged_idx = set()
+          for ln in Path("ready_assets.txt").read_text(encoding="utf-8").splitlines():
+              m = re.match(r"l67_ready_(\d+)__meta\.json$", ln.strip())
+              if m:
+                  staged_idx.add(int(m.group(1)))
+          rem = [p["idx"] for p in manifest if f"{p['slug']}_4K60_MAX_CINEMA.mp4" not in (done_l6 if p["master_subfolder"] == "Link_6" else done_l7) and p["idx"] not in staged_idx]
           print(len(rem))
           EOF
           )
-          echo "Remaining unrendered Link 6 & 7 MP4s: $REMAIN"
+          echo "Remaining unrendered Link 6 & 7 MP4s (neither on Drive nor staged): $REMAIN"
           if [ "$REMAIN" -gt 0 ]; then
             QUEUED=$(gh run list --workflow render-link67-autopilot.yml --status queued --json databaseId -q 'length')
             if [ "$QUEUED" -eq 0 ]; then
@@ -281,5 +303,5 @@ jobs:
               echo "Next wave already queued ($QUEUED) - skipping duplicate trigger."
             fi
           else
-            echo "ALL 79 LINK 6 & 7 PROJECTS COMPLETED!"
+            echo "ALL 79 LINK 6 & 7 PROJECTS COMPLETED OR STAGED!"
           fi
