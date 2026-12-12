@@ -228,20 +228,8 @@ jobs:
             SEO_BASE=$(basename "$SEO_FILE")
             MP4_SIZE=$(stat -c %s "$MP4_FILE")
             PARTS_JSON=$(python3 -c "import glob, json, os; print(json.dumps(sorted(os.path.basename(x) for x in glob.glob('${STAGE_DIR}/${PREFIX}part_*'))))")
-            python3 - << EOF
-import json
-meta = {
-    "idx": int("${IDX}"),
-    "subfolder": "${SUBFOLDER}",
-    "target_folder_id": "${TARGET_FOLDER_ID}",
-    "mp4_name": "${MP4_BASE}",
-    "mp4_size": int("${MP4_SIZE}"),
-    "qa_name": "${QA_BASE}",
-    "seo_name": "${SEO_BASE}",
-    "parts": ${PARTS_JSON},
-}
-open("${STAGE_DIR}/${PREFIX}meta.json", "w").write(json.dumps(meta, indent=2))
-EOF
+            IDX="$IDX" SUBFOLDER="$SUBFOLDER" TARGET_FOLDER_ID="$TARGET_FOLDER_ID" MP4_BASE="$MP4_BASE" MP4_SIZE="$MP4_SIZE" QA_BASE="$QA_BASE" SEO_BASE="$SEO_BASE" PARTS_JSON="$PARTS_JSON" META_OUT="${STAGE_DIR}/${PREFIX}meta.json" \
+              python3 -c 'import json, os; open(os.environ["META_OUT"], "w").write(json.dumps({"idx": int(os.environ["IDX"]), "subfolder": os.environ["SUBFOLDER"], "target_folder_id": os.environ["TARGET_FOLDER_ID"], "mp4_name": os.environ["MP4_BASE"], "mp4_size": int(os.environ["MP4_SIZE"]), "qa_name": os.environ["QA_BASE"], "seo_name": os.environ["SEO_BASE"], "parts": json.loads(os.environ["PARTS_JSON"])}, indent=2))'
             gh release upload parade-4k60-ready "${STAGE_DIR}/${PREFIX}"* --clobber
             gh release view parade-4k60-ready --json assets -q ".assets[].name" | grep -q "^${PREFIX}meta\.json$"
             rm -rf "$STAGE_DIR"
