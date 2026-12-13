@@ -1,0 +1,298 @@
+name: Direct Cloud-to-Drive 4K60 MAX CINEMA - Link 8 Photorealistic Autopilot (10 Parades)
+
+on:
+  workflow_dispatch:
+    inputs:
+      wave_size:
+        description: "Number of unrendered 30-min projects per wave (default 5)"
+        required: false
+        default: "5"
+      target_idx:
+        description: "Optional specific project idx (1..10) or empty for auto next wave"
+        required: false
+        default: ""
+  workflow_run:
+    workflows: ["Direct Cloud-to-Drive 4K60 MAX CINEMA - Link 6 & 7 Photorealistic Autopilot (79 Parades)"]
+    types:
+      - completed
+
+concurrency:
+  group: parade-link8-photorealistic-autopilot
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  prepare-matrix:
+    runs-on: ubuntu-latest
+    outputs:
+      projects: ${{ steps.set-matrix.outputs.projects }}
+    steps:
+      - name: Checkout Studio Repository
+        uses: actions/checkout@v4
+
+      - name: Install Rclone & Select Next Link 8 Wave (After Link 6+7 Done)
+        id: set-matrix
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GDRIVE_RCLONE_CONF: ${{ secrets.GDRIVE_RCLONE_CONF }}
+          WAVE_SIZE: ${{ inputs.wave_size }}
+          TARGET_IDX: ${{ inputs.target_idx }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq rclone
+          mkdir -p ~/.config/rclone
+          echo "$GDRIVE_RCLONE_CONF" > ~/.config/rclone/rclone.conf
+
+          MASTER_USER_ID="1QepPQ78wmcTm4ULajQO5HaAmGhdFHuV8"
+          rclone lsf "gdrive,root_folder_id=${MASTER_USER_ID}:Link_6" --include "*.mp4" 2>/dev/null > done_l6.txt || true
+          rclone lsf "gdrive,root_folder_id=${MASTER_USER_ID}:Link_7" --include "*.mp4" 2>/dev/null > done_l7.txt || true
+          rclone lsf "gdrive,root_folder_id=1AN1q9OmzlWVRDMFeN40i2RI2ysxvkplY:" --include "*.mp4" 2>/dev/null > done_l8.txt || true
+          gh release view parade-4k60-ready --json assets -q ".assets[].name" 2>/dev/null > ready_assets.txt || true
+
+          python3 - << 'EOF'
+          import json, os, re
+          from pathlib import Path
+
+          done_l6 = set(x.strip() for x in Path("done_l6.txt").read_text(encoding="utf-8").splitlines() if x.strip())
+          done_l7 = set(x.strip() for x in Path("done_l7.txt").read_text(encoding="utf-8").splitlines() if x.strip())
+          done_l8 = set(x.strip() for x in Path("done_l8.txt").read_text(encoding="utf-8").splitlines() if x.strip())
+          ready_lines = Path("ready_assets.txt").read_text(encoding="utf-8").splitlines()
+
+          staged_l67 = set()
+          staged_l8 = set()
+          for ln in ready_lines:
+              m67 = re.match(r"l67_ready_(\d+)__meta\.json$", ln.strip())
+              if m67:
+                  staged_l67.add(int(m67.group(1)))
+              m8 = re.match(r"l8_ready_(\d+)__meta\.json$", ln.strip())
+              if m8:
+                  staged_l8.add(int(m8.group(1)))
+
+          if os.environ.get("EVENT_NAME") != "workflow_dispatch":
+              m67_list = json.loads(Path("scripts/parade_link67_manifest.json").read_text(encoding="utf-8"))
+              rem67 = [p["idx"] for p in m67_list if f"{p['slug']}_4K60_MAX_CINEMA.mp4" not in (done_l6 if p["master_subfolder"] == "Link_6" else done_l7) and p["idx"] not in staged_l67]
+              if rem67:
+                  print(f"Link 6+7 still has {len(rem67)} unrendered projects - waiting before starting Link 8.")
+                  with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+                      f.write("projects=[]\n")
+                  raise SystemExit(0)
+
+          manifest = json.loads(Path("scripts/parade_link8_manifest.json").read_text(encoding="utf-8"))
+          t_idx = os.environ.get("TARGET_IDX", "").strip()
+          w_size = int(os.environ.get("WAVE_SIZE") or "5")
+
+          if t_idx:
+              selected = [int(x.strip()) for x in t_idx.split(",") if x.strip()]
+          else:
+              unrendered = []
+              for p in manifest:
+                  expected_mp4 = f"{p['slug']}_4K60_MAX_CINEMA.mp4"
+                  if expected_mp4 not in done_l8 and p["idx"] not in staged_l8:
+                      unrendered.append(p["idx"])
+              print(f"Remaining Link 8 projects: {len(unrendered)}/{len(manifest)} (staged={len(staged_l8)})")
+              selected = unrendered[:w_size]
+
+          print("Selected Link 8 wave:", selected)
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write(f"projects={json.dumps(selected)}\n")
+          EOF
+
+  render-link8-shards:
+    needs: prepare-matrix
+    if: ${{ needs.prepare-matrix.outputs.projects != '[]' && needs.prepare-matrix.outputs.projects != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 110
+    strategy:
+      fail-fast: false
+      max-parallel: 18
+      matrix:
+        proj: ${{ fromJson(needs.prepare-matrix.outputs.projects) }}
+        shard: [0, 1, 2, 3, 4, 5]
+    steps:
+      - name: Free Runner Disk Space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+
+      - name: Checkout Studio Repository
+        uses: actions/checkout@v4
+
+      - name: Check If Shard Already Rendered
+        id: check_shard
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          SHARD_MP4=$(printf "l8_shard_%02d_%02d.mp4" "${{ matrix.proj }}" "${{ matrix.shard }}")
+          if gh release view parade-4k60-max-cinema --json assets -q ".assets[].name" | grep -q "^${SHARD_MP4}$"; then
+            echo "Shard ${SHARD_MP4} already exists - skipping!"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install Multimedia Stack
+        if: steps.check_shard.outputs.skip != 'true'
+        run: |
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq ffmpeg rclone python3-pip
+          pip3 install --break-system-packages -q opencv-python-headless numpy gdown yt-dlp
+
+      - name: Render Photorealistic 4K60 Shard ${{ matrix.shard }}/6 for Link 8 Project ${{ matrix.proj }}
+        if: steps.check_shard.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GDRIVE_RCLONE_CONF: ${{ secrets.GDRIVE_RCLONE_CONF }}
+        run: |
+          set -e
+          mkdir -p ~/.config/rclone
+          echo "$GDRIVE_RCLONE_CONF" > ~/.config/rclone/rclone.conf
+
+          python3 scripts/festival_parade_master_pipeline.py "${{ matrix.proj }}" \
+            --manifest "parade_link8_manifest.json" \
+            --shard-prefix "l8_shard" \
+            --shard-idx "${{ matrix.shard }}" \
+            --num-shards 6
+
+          echo "Uploading rendered shard to GitHub Release..."
+          gh release upload parade-4k60-max-cinema output_parade/l8_shard_* --clobber
+
+  assemble-link8-projects:
+    needs: [prepare-matrix, render-link8-shards]
+    if: ${{ always() && needs.prepare-matrix.outputs.projects != '[]' && needs.prepare-matrix.outputs.projects != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        proj: ${{ fromJson(needs.prepare-matrix.outputs.projects) }}
+    steps:
+      - name: Free Runner Disk Space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+
+      - name: Checkout Studio Repository
+        uses: actions/checkout@v4
+
+      - name: Install Rclone & Headless Stack
+        run: |
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq ffmpeg rclone python3-pip
+          pip3 install --break-system-packages -q opencv-python-headless numpy
+
+      - name: Assemble 4K60 Master, Sync to Link_8 & Purge Shards
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GDRIVE_RCLONE_CONF: ${{ secrets.GDRIVE_RCLONE_CONF }}
+        run: |
+          set -e
+          IDX="${{ matrix.proj }}"
+          SHARD_PREFIX=$(printf "l8_shard_%02d_" "$IDX")
+          TARGET_FOLDER_ID="1AN1q9OmzlWVRDMFeN40i2RI2ysxvkplY"
+
+          mkdir -p ~/.config/rclone output_parade
+          echo "$GDRIVE_RCLONE_CONF" > ~/.config/rclone/rclone.conf
+
+          ALL_EXIST=true
+          for s in 0 1 2 3 4 5; do
+            S_NAME=$(printf "l8_shard_%02d_%02d.mp4" "$IDX" "$s")
+            if ! gh release view parade-4k60-max-cinema --json assets -q ".assets[].name" | grep -q "^${S_NAME}$"; then
+              echo "Missing shard: $S_NAME"
+              ALL_EXIST=false
+            fi
+          done
+
+          if [ "$ALL_EXIST" != "true" ]; then
+            echo "Not all 6 shards exist for Link 8 Project $IDX - will retry cleanly in next wave."
+            exit 1
+          fi
+
+          gh release download parade-4k60-max-cinema -p "${SHARD_PREFIX}*" -D output_parade/ --clobber
+
+          python3 scripts/festival_parade_master_pipeline.py "$IDX" \
+            --manifest "parade_link8_manifest.json" \
+            --shard-prefix "l8_shard" \
+            --assemble-shards 6
+
+          rm -f output_parade/${SHARD_PREFIX}*
+
+          MP4_FILE=$(ls output_parade/*_4K60_MAX_CINEMA.mp4 | head -n 1)
+          QA_FILE=$(ls output_parade/*_QA_Report.json | head -n 1)
+          SEO_FILE=$(ls output_parade/*_SEO_meta.json | head -n 1)
+
+          if python3 scripts/upload_resumable_gdrive.py "$MP4_FILE" "$TARGET_FOLDER_ID"; then
+            [ -n "$QA_FILE" ] && python3 scripts/upload_resumable_gdrive.py "$QA_FILE" "$TARGET_FOLDER_ID" || true
+            [ -n "$SEO_FILE" ] && python3 scripts/upload_resumable_gdrive.py "$SEO_FILE" "$TARGET_FOLDER_ID" || true
+          else
+            STAGE_DIR="stage_l8_${IDX}"
+            mkdir -p "$STAGE_DIR"
+            PREFIX=$(printf "l8_ready_%02d__" "$IDX")
+            split -b 1800M -d -a 2 "$MP4_FILE" "${STAGE_DIR}/${PREFIX}part_"
+            [ -n "$QA_FILE" ] && cp "$QA_FILE" "${STAGE_DIR}/${PREFIX}qa.json"
+            [ -n "$SEO_FILE" ] && cp "$SEO_FILE" "${STAGE_DIR}/${PREFIX}seo.json"
+
+            MP4_BASE=$(basename "$MP4_FILE")
+            QA_BASE=$(basename "$QA_FILE")
+            SEO_BASE=$(basename "$SEO_FILE")
+            MP4_SIZE=$(stat -c %s "$MP4_FILE")
+            PARTS_JSON=$(python3 -c "import glob, json, os; print(json.dumps(sorted(os.path.basename(x) for x in glob.glob('${STAGE_DIR}/${PREFIX}part_*'))))")
+            IDX="$IDX" SUBFOLDER="Link_8" TARGET_FOLDER_ID="$TARGET_FOLDER_ID" MP4_BASE="$MP4_BASE" MP4_SIZE="$MP4_SIZE" QA_BASE="$QA_BASE" SEO_BASE="$SEO_BASE" PARTS_JSON="$PARTS_JSON" META_OUT="${STAGE_DIR}/${PREFIX}meta.json" \
+              python3 -c 'import json, os; open(os.environ["META_OUT"], "w").write(json.dumps({"idx": int(os.environ["IDX"]), "subfolder": os.environ["SUBFOLDER"], "target_folder_id": os.environ["TARGET_FOLDER_ID"], "mp4_name": os.environ["MP4_BASE"], "mp4_size": int(os.environ["MP4_SIZE"]), "qa_name": os.environ["QA_BASE"], "seo_name": os.environ["SEO_BASE"], "parts": json.loads(os.environ["PARTS_JSON"])}, indent=2))'
+            gh release upload parade-4k60-ready "${STAGE_DIR}/${PREFIX}"* --clobber
+            gh release view parade-4k60-ready --json assets -q ".assets[].name" | grep -q "^${PREFIX}meta\.json$"
+            rm -rf "$STAGE_DIR"
+          fi
+
+          for s in 0 1 2 3 4 5; do
+            gh release delete-asset parade-4k60-max-cinema $(printf "l8_shard_%02d_%02d.mp4" "$IDX" "$s") -y || true
+            gh release delete-asset parade-4k60-max-cinema $(printf "l8_shard_%02d_%02d.json" "$IDX" "$s") -y || true
+          done
+          echo "Link 8 Project $IDX completed!"
+
+  trigger-next-wave:
+    needs: [prepare-matrix, assemble-link8-projects]
+    if: ${{ always() && needs.prepare-matrix.outputs.projects != '[]' && needs.prepare-matrix.outputs.projects != '' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Studio Repository
+        uses: actions/checkout@v4
+
+      - name: Install Rclone & Auto-Chain Next Link 8 Wave
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GDRIVE_RCLONE_CONF: ${{ secrets.GDRIVE_RCLONE_CONF }}
+        run: |
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq rclone
+          mkdir -p ~/.config/rclone
+          echo "$GDRIVE_RCLONE_CONF" > ~/.config/rclone/rclone.conf
+
+          rclone lsf "gdrive,root_folder_id=1AN1q9OmzlWVRDMFeN40i2RI2ysxvkplY:" --include "*.mp4" 2>/dev/null > done_l8.txt || true
+          gh release view parade-4k60-ready --json assets -q ".assets[].name" 2>/dev/null > ready_assets.txt || true
+
+          REMAIN=$(python3 - << 'EOF'
+          import json, re
+          from pathlib import Path
+          manifest = json.loads(Path("scripts/parade_link8_manifest.json").read_text(encoding="utf-8"))
+          done_l8 = set(x.strip() for x in Path("done_l8.txt").read_text(encoding="utf-8").splitlines() if x.strip())
+          staged_l8 = set()
+          for ln in Path("ready_assets.txt").read_text(encoding="utf-8").splitlines():
+              m = re.match(r"l8_ready_(\d+)__meta\.json$", ln.strip())
+              if m:
+                  staged_l8.add(int(m.group(1)))
+          rem = [p["idx"] for p in manifest if f"{p['slug']}_4K60_MAX_CINEMA.mp4" not in done_l8 and p["idx"] not in staged_l8]
+          print(len(rem))
+          EOF
+          )
+          echo "Remaining unrendered Link 8 projects: $REMAIN"
+          if [ "$REMAIN" -gt 0 ]; then
+            QUEUED=$(gh run list --workflow render-link8-autopilot.yml --status queued --json databaseId -q 'length')
+            if [ "$QUEUED" -eq 0 ]; then
+              gh workflow run render-link8-autopilot.yml -f wave_size=5
+            fi
+          else
+            echo "ALL 10 LINK 8 PROJECTS COMPLETED OR STAGED!"
+          fi
